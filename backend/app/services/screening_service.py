@@ -184,8 +184,6 @@ class ScreeningService:
             requires_manual_doctor_review=requires_manual_doctor_review,
             referral_urgency=referral_urgency,
             status=screening_status,
-            billing_status="₹25 Valid Scan",
-            billing_amount=25.0,
             systemic_risk=triage["systemic_risk"],
             next_screening_interval=triage["next_interval"]
         )
@@ -231,7 +229,7 @@ class ScreeningService:
         audit = AuditLog(
             screening_id=screening_id,
             event_type="SCREENING_COMPLETE",
-            details=f"Analyzed in {prediction_result['inference_time_ms']}ms: Grade {grade} ({prediction_result['grade_name']}). Uncertainty: {uncertainty_score:.4f}{safety_note}. Billed ₹25."
+            details=f"Analyzed in {prediction_result['inference_time_ms']}ms: Grade {grade} ({prediction_result['grade_name']}). Uncertainty: {uncertainty_score:.4f}{safety_note}."
         )
         db.add(audit)
 
@@ -255,7 +253,6 @@ class ScreeningService:
             "lesions": lesion_data,
             "status": screening.status,
             "referral_urgency": screening.referral_urgency,
-            "billing_status": "₹25 Valid Scan",
             "systemic_risk": triage["systemic_risk"],
             "next_screening_interval": triage["next_interval"]
         }
@@ -290,9 +287,6 @@ class ScreeningService:
             current_grade = doctor.confirmed_grade if doctor else (screening.predicted_grade if screening.predicted_grade is not None else (screening.icdr_grade or 0))
             triage = get_triage_info(current_grade)
 
-        billing_status = screening.billing_status or ("₹0 Charged — Waived by IQA Gatekeeper" if not screening.iqa_passed else "₹25 Valid Scan")
-        billing_amount = screening.billing_amount if screening.billing_amount is not None else (0.0 if not screening.iqa_passed else 25.0)
-        commercial_tier = "Tier 1: Free Automated Quality Pre-Screening (Zero-Charge Protection)" if not screening.iqa_passed else "Tier 2: Primary Valid Diagnostic Tele-Ophthalmology Scan"
         systemic_risk = screening.systemic_risk or triage["systemic_risk"]
         next_screening_interval = screening.next_screening_interval or triage["next_interval"]
 
@@ -380,9 +374,6 @@ class ScreeningService:
             "requires_manual_doctor_review": bool(screening.requires_manual_doctor_review) if hasattr(screening, "requires_manual_doctor_review") else False,
             "created_at": screening.created_at.isoformat(),
             "report_pdf_url": f"/api/v1/screenings/{record_uuid}/report.pdf",
-            "billing_status": billing_status,
-            "billing_amount": billing_amount,
-            "commercial_tier": commercial_tier,
             "systemic_risk": systemic_risk,
             "next_screening_interval": next_screening_interval,
             "uploaded_by_id": screening.uploaded_by_id,

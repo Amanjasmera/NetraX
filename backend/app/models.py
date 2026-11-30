@@ -104,8 +104,6 @@ class Screening(Base):
     referral_urgency = Column(String(50), default="ROUTINE", index=True)
     status = Column(String(50), default="ANALYZED", index=True)
     doctor_notes = Column(Text, nullable=True)
-    billing_status = Column(String(100), default="₹25 Valid Scan")
-    billing_amount = Column(Float, default=25.0)
     systemic_risk = Column(String(120), default="Low Systemic Risk")
     next_screening_interval = Column(String(120), default="12 Months")
 
@@ -448,12 +446,9 @@ class ScreeningDetailResponse(BaseModel):
     created_at: datetime
     report_pdf_url: Optional[str] = None
 
-    # New fields for PS-14 Commercial & Clinical Stratification
+    # Clinical Stratification & Uncertainty Fields
     uncertainty_score: float = 0.0
     requires_manual_doctor_review: bool = False
-    billing_status: str = "₹25 Valid Scan"
-    billing_amount: float = 25.0
-    commercial_tier: str = "Tier 2: Valid Diagnostic Tele-Ophthalmology Scan"
     systemic_risk: str = "Low Systemic Risk"
     next_screening_interval: str = "12 Months (Annual Screening)"
     bilingual_explanation: Optional[BilingualExplanation] = None

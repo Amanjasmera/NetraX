@@ -40,7 +40,6 @@ class PDFReportGenerator:
     Supports pulling structured data directly from SQLite DB or from dictionary.
     Includes:
       - Systemic Risk Stratification & Next Screening Interval
-      - 3-Tier Commercial Model & IQA Billing Protection Status
       - Bilingual (English + Hindi) patient explanations
       - Suspected microvascular lesions & multi-modal explainability maps
     """
@@ -213,49 +212,17 @@ class PDFReportGenerator:
         elements.append(patient_table)
         elements.append(Spacer(1, 8))
 
-        # =====================================================================
-        # 3. 3-TIER COMMERCIAL MODEL & IQA BILLING PROTECTION STATUS
-        # =====================================================================
+        # Resolve clinical triage metadata
         if not iqa_passed:
-            billing_text = "₹0 Charged — Waived by IQA Gatekeeper"
-            tier_text = "Tier 1: Free Automated Quality Pre-Screening Gatekeeper (Zero-Charge Protection)"
-            billing_bg = colors.HexColor("#ECFDF5")  # Emerald light
-            billing_border = colors.HexColor("#10B981")
-            billing_badge_color = colors.HexColor("#047857")
             triage = get_iqa_rejection_triage(
                 error_codes=iqa.get("error_codes", []),
                 feedback=iqa.get("feedback", ""),
                 recapture_instructions=iqa.get("recapture_instructions", "")
             )
         else:
-            billing_text = "₹25 Valid Scan"
-            tier_text = "Tier 2: Primary Valid Diagnostic Tele-Ophthalmology Scan (3-Tier Scalable Rural Model)"
-            billing_bg = colors.HexColor("#EFF6FF")  # Blue light
-            billing_border = colors.HexColor("#3B82F6")
-            billing_badge_color = colors.HexColor("#1D4ED8")
             pred = screening_data.get("prediction") or {}
             grade = pred.get("predicted_grade", 0)
             triage = get_triage_info(grade)
-
-        commercial_box = [
-            [
-                Paragraph(f"<b>3-TIER COMMERCIAL MODEL STATUS:</b> {tier_text}", body_style),
-                Paragraph(f"<font color='white'><b>{billing_text}</b></font>", ParagraphStyle("BillBadge", parent=bold_style, textColor=colors.white, alignment=1, fontSize=9))
-            ]
-        ]
-        comm_table = Table(commercial_box, colWidths=[400, 150])
-        comm_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (0, 0), billing_bg),
-            ('BACKGROUND', (1, 0), (1, 0), billing_badge_color),
-            ('BOX', (0, 0), (-1, -1), 0.75, billing_border),
-            ('TOPPADDING', (0, 0), (-1, -1), 4),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-            ('LEFTPADDING', (0, 0), (-1, -1), 6),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 6),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ]))
-        elements.append(comm_table)
-        elements.append(Spacer(1, 8))
 
         # =====================================================================
         # 4. SYSTEMIC RISK STRATIFICATION & NEXT SCREENING INTERVAL

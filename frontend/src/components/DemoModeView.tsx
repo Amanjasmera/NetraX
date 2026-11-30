@@ -252,7 +252,6 @@ const IN_MEMORY_DEMO_RESULTS: Record<string, { detail: ScreeningDetail | null; e
       uncertainty_score: 0.042,
       requires_manual_doctor_review: false,
       created_at: new Date().toISOString(),
-      billing_status: '₹25 Valid Scan',
       systemic_risk: 'Low Systemic Risk',
       next_screening_interval: '12 Months (Annual Screening)',
       bilingual_explanation: {
@@ -323,7 +322,6 @@ const IN_MEMORY_DEMO_RESULTS: Record<string, { detail: ScreeningDetail | null; e
       uncertainty_score: 0.115,
       requires_manual_doctor_review: false,
       created_at: new Date().toISOString(),
-      billing_status: '₹25 Valid Scan',
       systemic_risk: 'Moderate Systemic Risk',
       next_screening_interval: '6 to 12 Months',
       bilingual_explanation: {
@@ -394,7 +392,6 @@ const IN_MEMORY_DEMO_RESULTS: Record<string, { detail: ScreeningDetail | null; e
       uncertainty_score: 0.185,
       requires_manual_doctor_review: false,
       created_at: new Date().toISOString(),
-      billing_status: '₹25 Valid Scan',
       systemic_risk: 'High Microvascular Risk',
       next_screening_interval: '2 to 4 Weeks Consultation',
       bilingual_explanation: {
@@ -465,7 +462,6 @@ const IN_MEMORY_DEMO_RESULTS: Record<string, { detail: ScreeningDetail | null; e
       uncertainty_score: 0.142,
       requires_manual_doctor_review: true,
       created_at: new Date().toISOString(),
-      billing_status: '₹25 Valid Scan',
       systemic_risk: 'Critical Microvascular Risk',
       next_screening_interval: '1 to 2 Weeks Specialist Referral',
       bilingual_explanation: {
@@ -536,7 +532,6 @@ const IN_MEMORY_DEMO_RESULTS: Record<string, { detail: ScreeningDetail | null; e
       uncertainty_score: 0.089,
       requires_manual_doctor_review: true,
       created_at: new Date().toISOString(),
-      billing_status: '₹25 Valid Scan',
       systemic_risk: 'Emergency Vision Loss Risk',
       next_screening_interval: 'Within 72 Hours (Urgent Laser / Anti-VEGF)',
       bilingual_explanation: {
@@ -698,11 +693,6 @@ export const DemoModeView: React.FC<DemoModeViewProps> = ({
             <p className="text-xs sm:text-sm text-rose-200/90 leading-relaxed">
               {iqaRejection}
             </p>
-            <div className="pt-2">
-              <span className="inline-block px-3.5 py-1 rounded-full text-xs font-bold bg-emerald-950/80 text-emerald-300 border border-emerald-500/40">
-                ₹0 Charged — Automatic Quality Protection Active
-              </span>
-            </div>
           </div>
         </div>
       )}

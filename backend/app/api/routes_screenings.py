@@ -74,7 +74,6 @@ async def analyze_retinal_image(
     Primary Retinal Screening Intake:
     1. Validates file header and dimensions.
     2. Runs OpenCV Image Quality Assessment (IQA Gate).
-       - Zero-Charge Billing Protection: Waives fee (₹0 Charged) on poor quality / blurry scans.
     3. Runs non-blocking PyTorch EfficientNet-B0 inference off the main event loop.
     4. Computes Grad-CAM explainability and segments microvascular anomalies.
     5. Generates bilingual clinical PDF report and saves structured database records.
@@ -261,7 +260,6 @@ def list_screenings(
             "status": s.status,
             "confirmed_grade": doctor.confirmed_grade if doctor else None,
             "created_at": s.created_at.isoformat() if s.created_at else None,
-            "billing_status": s.billing_status or ("₹0 Charged — Waived by IQA Gatekeeper" if not s.iqa_passed else "₹25 Valid Scan"),
             "systemic_risk": s.systemic_risk or "Low Systemic Risk",
             "next_screening_interval": s.next_screening_interval or "12 Months",
             "patient_phone": getattr(s, "patient_phone", None),
@@ -562,7 +560,6 @@ def list_unverified_screenings(
             "referral_urgency": s.referral_urgency,
             "status": s.status,
             "created_at": s.created_at.isoformat() if s.created_at else None,
-            "billing_status": s.billing_status or "₹25 Valid Scan"
         })
     return {
         "total": total,

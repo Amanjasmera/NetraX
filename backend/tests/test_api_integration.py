@@ -165,9 +165,10 @@ def test_screening_analyze_api_flow():
         assert "requires_manual_doctor_review" in body
         assert body["report_pdf_url"] is not None
 
-        # Verify 3-Tier Commercial Model & Risk Stratification
-        assert body["billing_status"] == "₹25 Valid Scan"
-        assert body["billing_amount"] == 25.0
+        # Verify Risk Stratification & Bilingual Guidance
+        assert "billing_status" not in body
+        assert "billing_amount" not in body
+        assert "commercial_tier" not in body
         assert "systemic_risk" in body
         assert "next_screening_interval" in body
         assert "bilingual_explanation" in body

@@ -83,7 +83,6 @@ export interface ScreeningDetail {
   requires_manual_doctor_review?: boolean;
   created_at: string;
   report_pdf_url?: string;
-  billing_status?: string;
   systemic_risk?: string;
   next_screening_interval?: string;
   patient_phone?: string;

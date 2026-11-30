@@ -14,7 +14,7 @@ Diabetic Retinopathy (DR) affects approximately 12–17% of India's 74+ million 
 
 **RetinaVision-AI** is a clinical-grade, full-stack decision-support platform that transforms raw retinal fundus photographs into explainable, triaged diagnostic outputs:
 1. **Automated Image Quality Assessment (IQA Gatekeeper)** via OpenCV before executing compute-intensive models.
-2. **Zero-Charge IQA Billing Protection (3-Tier Commercial Model)**: Automatically waives screening fee (**₹0 Charged — Waived by IQA Gatekeeper**) on blurry, underexposed, or non-retinal images, while billing **₹25 Valid Scan** only upon successful clinical acquisition.
+2. **Automated IQA Quality Gatekeeper**: Automatically rejects blurry, underexposed, or non-retinal images before AI grading and provides real-time recapture instructions.
 3. **Ben Graham Color Equalization & CLAHE** to handle varied non-mydriatic camera lighting and ethnic pigmentation differences.
 4. **5-Class ICDR Severity Grading** (No DR, Mild NPDR, Moderate NPDR, Severe NPDR, Proliferative DR) powered by PyTorch EfficientNet-B0 with temperature calibration.
 5. **Microvasculature Lesion Segmentation** quantifying Microaneurysms (MAs), Intraretinal Hemorrhages (HE), and Hard/Soft Exudates (EX).
@@ -45,26 +45,16 @@ The SQLite database implements five structured tables:
 
 ---
 
-## 4. 3-Tier Commercial Model & IQA Billing Protection
-
-| Tier | Name | Cost (INR) | Gatekeeper Condition |
-| :--- | :--- | :--- | :--- |
-| **Tier 1** | **Free Automated Quality Triage** | **₹0** | Triggered on blurry, dark, or non-retinal images (`iqa_passed = False`). Fee waived by IQA Gatekeeper. |
-| **Tier 2** | **Valid Diagnostic Tele-Screening** | **₹25** | Charged upon passing IQA with full 5-class grading, lesion analysis, and bilingual report. |
-| **Tier 3** | **Specialist Tele-Consultation** | **₹150** | Optional tele-ophthalmology second opinion review and prescription referral. |
-
----
-
-## 5. Quickstart: Running the Application Locally
+## 4. Quickstart: Running the Application Locally
 
 ### Prerequisites
 - Python 3.11+
 - Node.js 18+ and npm
 
-### 5.1 One-Click Launcher (Windows)
+### 4.1 One-Click Launcher (Windows)
 Double-click `start.bat` in the root folder, which starts both backend and frontend services simultaneously.
 
-### 5.2 Manual Backend Execution
+### 4.2 Manual Backend Execution
 ```bash
 # Navigate to backend directory
 cd backend
@@ -78,7 +68,7 @@ python run_backend.py
 - API Docs (Swagger): `http://localhost:8000/docs`
 - Health Endpoint: `http://localhost:8000/api/v1/health`
 
-### 5.3 Manual Frontend Execution
+### 4.3 Manual Frontend Execution
 ```bash
 # Navigate to frontend directory
 cd frontend
@@ -91,14 +81,14 @@ npm run dev
 ```
 - Web Application: `http://localhost:5173`
 
-### 5.4 Running Integration Tests
+### 4.4 Running Integration Tests
 ```bash
 python backend/tests/test_api_integration.py
 ```
 
 ---
 
-## 6. Strict Model Honesty Protocol
+## 5. Strict Model Honesty Protocol
 
 RetinaVision-AI explicitly rejects fake diagnostics:
 - Every prediction exposes its **Provenance & Checkpoint Verification Status**.

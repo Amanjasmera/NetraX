@@ -314,17 +314,6 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
                     : (lang === 'hi' ? 'छवि गुणवत्ता: अस्वीकृत (धुंधली फोटो)' : 'Quality Gate: FAILED — Retake Required')}
                 </span>
               </div>
-              <span
-                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                  iqaResult.passed
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                    : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                }`}
-              >
-                {iqaResult.passed
-                  ? (lang === 'hi' ? '₹25 मान्य स्कैन' : '₹25 Valid Scan')
-                  : (lang === 'hi' ? '₹0 शुल्क छूट (सुरक्षित)' : '₹0 Billed — Waived')}
-              </span>
             </div>
 
             {/* Error tags if rejected */}
