@@ -2,6 +2,7 @@ import React from 'react';
 import { X, Download, FileText } from 'lucide-react';
 import { ScreeningDetail } from '../types';
 import { Language, translations } from '../utils/language';
+import { resolveAssetUrl, formatEyeSideLabel } from '../services/api';
 
 interface ReportModalProps {
   screening: ScreeningDetail;
@@ -11,7 +12,7 @@ interface ReportModalProps {
 
 export const ReportModal: React.FC<ReportModalProps> = ({ screening, lang, onClose }) => {
   const t = translations[lang];
-  const pdfUrl = `/api/v1/screenings/${screening.id}/report.pdf`;
+  const pdfUrl = resolveAssetUrl(`/api/v1/screenings/${screening.id}/report.pdf`) || `/api/v1/screenings/${screening.id}/report.pdf`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#04070d]/85 backdrop-blur-xl pop-in">
@@ -27,7 +28,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({ screening, lang, onClo
                 NETRA X • Bilingual Clinical Screening Report
               </h3>
               <p className="text-xs text-[#9ab0c9] font-mono">
-                {screening.patient.full_name} • {screening.eye_side === 'RIGHT' ? 'Right Eye (OD)' : 'Left Eye (OS)'}
+                {screening.patient.full_name} • {formatEyeSideLabel(screening.eye_side, lang)}
               </p>
             </div>
           </div>

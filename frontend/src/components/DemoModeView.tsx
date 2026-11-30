@@ -1,14 +1,8 @@
 import React, { useState } from 'react';
 import {
   Sparkles,
-  PlayCircle,
-  ShieldCheck,
-  CheckCircle2,
   RefreshCw,
-  Info,
   ArrowRight,
-  Eye,
-  FileText,
   ShieldAlert
 } from 'lucide-react';
 import { Language } from '../utils/language';
@@ -35,10 +29,10 @@ interface BenchmarkCase {
   icon: string;
   label: string;
   labelHi: string;
-  badge: string;
-  badgeHi: string;
   severityPill: string;
-  summary: string;
+  severityPillHi: string;
+  finding: string;
+  actionTip: string;
   colorTheme: {
     border: string;
     activeBorder: string;
@@ -58,20 +52,20 @@ const BENCHMARKS: BenchmarkCase[] = [
     gender: 'Male',
     grade: 0,
     icon: '🟢',
-    label: 'Grade 0: Normal Retina',
-    labelHi: 'ग्रेड 0: सामान्य रेटिना',
-    badge: 'Normal Control (No DR)',
-    badgeHi: 'कोई रेटिनोपैथी नहीं',
-    severityPill: 'Normal Control',
-    summary: 'Clear macula and sharp disc margin. Zero hemorrhages or exudates.',
+    label: 'Grade 0 — Healthy Eye',
+    labelHi: 'ग्रेड 0 — स्वस्थ आँख',
+    severityPill: 'No Risk',
+    severityPillHi: 'कोई जोखिम नहीं',
+    finding: 'Clear retina with no signs of diabetes damage.',
+    actionTip: 'Routine checkup only.',
     colorTheme: {
       border: 'border-emerald-500/30 hover:border-emerald-400',
       activeBorder: 'border-emerald-400 ring-2 ring-emerald-400/80',
-      bg: 'bg-emerald-950/20 hover:bg-emerald-950/40',
-      activeBg: 'bg-emerald-900/40',
+      bg: 'bg-emerald-950/20 hover:bg-emerald-950/35',
+      activeBg: 'bg-emerald-900/35',
       pillBg: 'bg-emerald-500/20 border-emerald-500/40',
       pillText: 'text-emerald-300',
-      glow: 'shadow-[0_0_20px_rgba(16,185,129,0.3)]',
+      glow: 'shadow-[0_0_20px_rgba(16,185,129,0.25)]',
     },
   },
   {
@@ -81,20 +75,20 @@ const BENCHMARKS: BenchmarkCase[] = [
     gender: 'Female',
     grade: 1,
     icon: '🟡',
-    label: 'Grade 1: Mild NPDR',
-    labelHi: 'ग्रेड 1: हल्का NPDR',
-    badge: 'Microaneurysms Only',
-    badgeHi: 'केवल सूक्ष्म उभार',
-    severityPill: 'Mild Risk',
-    summary: 'Isolated red pinpoint capillary dilatations. Baseline monitoring advised.',
+    label: 'Grade 1 — Early Signs',
+    labelHi: 'ग्रेड 1 — शुरुआती लक्षण',
+    severityPill: 'Low Risk',
+    severityPillHi: 'कम जोखिम',
+    finding: 'Tiny early spots found on the retina.',
+    actionTip: 'Keep blood sugar controlled and re-check yearly.',
     colorTheme: {
       border: 'border-amber-500/30 hover:border-amber-400',
       activeBorder: 'border-amber-400 ring-2 ring-amber-400/80',
-      bg: 'bg-amber-950/20 hover:bg-amber-950/40',
-      activeBg: 'bg-amber-900/40',
+      bg: 'bg-amber-950/20 hover:bg-amber-950/35',
+      activeBg: 'bg-amber-900/35',
       pillBg: 'bg-amber-500/20 border-amber-500/40',
       pillText: 'text-amber-300',
-      glow: 'shadow-[0_0_20px_rgba(245,158,11,0.3)]',
+      glow: 'shadow-[0_0_20px_rgba(245,158,11,0.25)]',
     },
   },
   {
@@ -104,20 +98,20 @@ const BENCHMARKS: BenchmarkCase[] = [
     gender: 'Male',
     grade: 2,
     icon: '🟠',
-    label: 'Grade 2: Moderate NPDR',
-    labelHi: 'ग्रेड 2: मध्यम NPDR',
-    badge: 'Exudates & Hemorrhages',
-    badgeHi: 'रिसाव व रक्तस्राव',
-    severityPill: 'Moderate Risk',
-    summary: 'Discrete yellow lipid exudates with dot-blot hemorrhages in 1-2 quadrants.',
+    label: 'Grade 2 — Moderate Damage',
+    labelHi: 'ग्रेड 2 — मध्यम बदलाव',
+    severityPill: 'Medium Risk',
+    severityPillHi: 'मध्यम जोखिम',
+    finding: 'More spots and fluid/leakage signs seen on the retina.',
+    actionTip: 'Book an eye specialist visit within a few months.',
     colorTheme: {
       border: 'border-orange-500/30 hover:border-orange-400',
       activeBorder: 'border-orange-400 ring-2 ring-orange-400/80',
-      bg: 'bg-orange-950/20 hover:bg-orange-950/40',
-      activeBg: 'bg-orange-900/40',
+      bg: 'bg-orange-950/20 hover:bg-orange-950/35',
+      activeBg: 'bg-orange-900/35',
       pillBg: 'bg-orange-500/20 border-orange-500/40',
       pillText: 'text-orange-300',
-      glow: 'shadow-[0_0_20px_rgba(249,115,22,0.3)]',
+      glow: 'shadow-[0_0_20px_rgba(249,115,22,0.25)]',
     },
   },
   {
@@ -127,20 +121,20 @@ const BENCHMARKS: BenchmarkCase[] = [
     gender: 'Female',
     grade: 3,
     icon: '🔴',
-    label: 'Grade 3: Severe NPDR',
-    labelHi: 'ग्रेड 3: गंभीर NPDR',
-    badge: '4-Quadrant Blots',
-    badgeHi: 'चारों भागों में धब्बे',
-    severityPill: 'Severe Risk',
-    summary: '4-2-1 Rule: >20 intraretinal hemorrhages in all 4 quadrants. High risk of progression.',
+    label: 'Grade 3 — Serious Damage',
+    labelHi: 'ग्रेड 3 — गंभीर बदलाव',
+    severityPill: 'High Risk',
+    severityPillHi: 'उच्च जोखिम',
+    finding: 'Widespread bleeding/spots across eye areas.',
+    actionTip: 'See an eye specialist promptly to protect vision.',
     colorTheme: {
       border: 'border-rose-500/30 hover:border-rose-400',
       activeBorder: 'border-rose-400 ring-2 ring-rose-400/80',
-      bg: 'bg-rose-950/20 hover:bg-rose-950/40',
-      activeBg: 'bg-rose-900/40',
+      bg: 'bg-rose-950/20 hover:bg-rose-950/35',
+      activeBg: 'bg-rose-900/35',
       pillBg: 'bg-rose-500/20 border-rose-500/40',
       pillText: 'text-rose-300',
-      glow: 'shadow-[0_0_20px_rgba(244,63,94,0.3)]',
+      glow: 'shadow-[0_0_20px_rgba(244,63,94,0.25)]',
     },
   },
   {
@@ -150,20 +144,20 @@ const BENCHMARKS: BenchmarkCase[] = [
     gender: 'Male',
     grade: 4,
     icon: '🚨',
-    label: 'Grade 4: Proliferative DR',
-    labelHi: 'ग्रेड 4: अत्यधिक गंभीर PDR',
-    badge: 'Neovascularization',
-    badgeHi: 'नई असामान्य रक्तवाहिकाएं',
-    severityPill: 'Critical Action',
-    summary: 'Neovascularization (NVD/NVE), preretinal hemorrhage risk. Urgent laser/anti-VEGF referral.',
+    label: 'Grade 4 — Urgent / Advanced',
+    labelHi: 'ग्रेड 4 — अत्यावश्यक / गंभीर',
+    severityPill: 'Urgent Care',
+    severityPillHi: 'तत्काल जांच',
+    finding: 'Fragile new blood vessels with high vision-loss risk.',
+    actionTip: 'Get urgent eye specialist care right away.',
     colorTheme: {
       border: 'border-red-500/40 hover:border-red-400',
       activeBorder: 'border-red-400 ring-2 ring-red-400/80',
-      bg: 'bg-red-950/30 hover:bg-red-950/50',
-      activeBg: 'bg-red-900/50',
+      bg: 'bg-red-950/25 hover:bg-red-950/45',
+      activeBg: 'bg-red-900/45',
       pillBg: 'bg-red-500/25 border-red-500/50',
       pillText: 'text-red-200',
-      glow: 'shadow-[0_0_22px_rgba(239,68,68,0.45)]',
+      glow: 'shadow-[0_0_22px_rgba(239,68,68,0.4)]',
     },
   },
   {
@@ -173,20 +167,20 @@ const BENCHMARKS: BenchmarkCase[] = [
     gender: 'Male',
     grade: 1,
     icon: '⚠️',
-    label: 'Blurry Sample (IQA Retake)',
-    labelHi: 'धुंधला फोटो (पुनः जांच)',
-    badge: 'Simulated Blur Artifact',
-    badgeHi: 'कैमरा शेक / धुंधलापन',
-    severityPill: '₹0 Waived Retake',
-    summary: 'Laplacian sharpness fails gate (<80). Diagnosis halted to prevent false negative. ₹0 billed.',
+    label: 'Blurry Photo (Retake Needed)',
+    labelHi: 'धुंधला फोटो (दोबारा लें)',
+    severityPill: 'Retake Needed',
+    severityPillHi: 'पुनः फोटो लें',
+    finding: 'Photo is too blurry or dark for a reliable check.',
+    actionTip: 'No charge; take a clearer, well-lit photo again.',
     colorTheme: {
-      border: 'border-slate-600/40 hover:border-slate-400',
+      border: 'border-slate-600/45 hover:border-slate-400',
       activeBorder: 'border-amber-400 ring-2 ring-amber-400/80',
-      bg: 'bg-slate-900/40 hover:bg-slate-900/70',
-      activeBg: 'bg-slate-900/80',
-      pillBg: 'bg-slate-700/40 border-slate-600/40',
-      pillText: 'text-slate-300',
-      glow: 'shadow-[0_0_18px_rgba(148,163,184,0.3)]',
+      bg: 'bg-slate-900/50 hover:bg-slate-900/75',
+      activeBg: 'bg-slate-900/85',
+      pillBg: 'bg-amber-500/15 border-amber-500/40',
+      pillText: 'text-amber-300',
+      glow: 'shadow-[0_0_18px_rgba(148,163,184,0.28)]',
     },
   },
 ];
@@ -586,43 +580,41 @@ export const DemoModeView: React.FC<DemoModeViewProps> = ({
 
   return (
     <div className="space-y-6 pop-in">
-      {/* Top Banner */}
-      <div className="glass-panel p-5 sm:p-6 rounded-2xl border border-sky-500/25 bg-slate-950/80 shadow-2xl relative overflow-hidden">
-        <div className="absolute top-0 right-0 w-44 h-44 bg-sky-500/10 rounded-full blur-3xl pointer-events-none" />
+      {/* Top Banner: Simple, Clear Instructions */}
+      <div className="glass-panel p-6 sm:p-7 rounded-3xl border border-sky-500/25 bg-[#0a1324]/90 shadow-2xl relative overflow-hidden">
+        <div className="absolute top-0 right-0 w-48 h-48 bg-sky-500/10 rounded-full blur-3xl pointer-events-none" />
 
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center space-x-2 mb-1">
-              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                PUBLIC CLINICAL BENCHMARK SHOWCASE
-              </span>
-              <span className="text-[10px] font-mono text-sky-400">
-                100% In-Memory • No DB / Login Required
-              </span>
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-5 relative z-10">
+          <div className="min-w-0 space-y-2">
+            <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full text-xs font-semibold bg-amber-400/15 text-amber-300 border border-amber-400/35">
+              <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span>Instant Practice Mode • No Login Needed</span>
             </div>
-            <h1 className="font-heading font-black text-xl sm:text-2xl text-white">
-              {lang === 'hi' ? 'डेमो एवं नमूना केस परीक्षण' : 'Demo Mode: 1-Click Clinical Benchmarks'}
+
+            <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
+              {lang === 'hi' ? 'एक क्लिक में सैंपल आँख स्कैन आज़माएं' : 'Try Sample Eye Scans in One Click'}
             </h1>
-            <p className="text-xs sm:text-sm text-slate-300/90 mt-1 max-w-2xl leading-relaxed">
+
+            <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
               {lang === 'hi'
-                ? 'बिना लॉगिन या डेटाबेस के सभी 5 ग्रेड (Grade 0 से 4) एवं IQA रिजेक्शन का त्वरित लाइव विश्लेषण देखें।'
-                : 'Click any pre-verified clinical fundus scan below to run instant inference, Grad-CAM heatmaps, and Bayesian uncertainty estimation without database writes or login requirements.'}
+                ? 'नीचे दिए किसी भी सैंपल केस को चुनें और देखें कि NETRA X किस तरह जोखिम बताता है और अगला कदम सुझाता है — बिना किसी लॉगिन या डेटा सेव किए।'
+                : 'Pick any sample eye report below to see how NETRA X spots eye risk, highlights problem areas, and guides next steps—without saving test data or needing an account.'}
             </p>
           </div>
 
           <button
             type="button"
             onClick={onSwitchToIntake}
-            className="self-start md:self-auto flex items-center space-x-2 px-5 py-3 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-500 hover:from-sky-400 hover:to-cyan-400 text-slate-950 font-heading font-bold text-xs sm:text-sm transition-all shadow-[0_0_20px_rgba(56,189,248,0.35)] shrink-0"
+            className="self-start md:self-center flex items-center space-x-2 px-5 py-3 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-500 hover:from-sky-400 hover:to-cyan-400 text-slate-950 font-bold text-xs sm:text-sm transition-all shadow-[0_0_20px_rgba(56,189,248,0.3)] shrink-0"
           >
-            <span>{lang === 'hi' ? 'वास्तविक मरीज स्कैन करें' : 'Scan Real Patient'}</span>
+            <span>{lang === 'hi' ? 'असली मरीज स्कैन करें' : 'Scan Real Patient'}</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      {/* Grid of 6 Benchmark Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+      {/* Balanced 3x2 Grid of Plain-Language Sample Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
         {BENCHMARKS.map((bm) => {
           const isSelected = selectedBenchmark === bm.file;
           const isCardLoading = localAnalyzing === bm.file || (isSelected && isLoading);
@@ -630,53 +622,61 @@ export const DemoModeView: React.FC<DemoModeViewProps> = ({
           return (
             <div
               key={bm.file}
-              className={`p-4 sm:p-5 rounded-2xl border transition-all duration-300 flex flex-col justify-between ${
+              className={`min-w-0 p-5 sm:p-6 rounded-2xl border transition-all duration-300 flex flex-col justify-between space-y-4 ${
                 isSelected
                   ? `${bm.colorTheme.activeBorder} ${bm.colorTheme.activeBg} ${bm.colorTheme.glow}`
                   : `${bm.colorTheme.border} ${bm.colorTheme.bg}`
               }`}
             >
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-2">
-                  <div className="flex items-center space-x-2 truncate">
-                    <span className="text-xl shrink-0">{bm.icon}</span>
-                    <h3 className="font-heading font-bold text-xs sm:text-sm text-white truncate">
+              <div className="space-y-3">
+                {/* Card Header: Clear Icon, Full Title (Zero Truncation), Status Badge */}
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="flex items-start space-x-2.5 min-w-0">
+                    <span className="text-xl leading-none mt-0.5 shrink-0">{bm.icon}</span>
+                    <h3 className="font-bold text-sm sm:text-base text-white leading-snug">
                       {lang === 'hi' ? bm.labelHi : bm.label}
                     </h3>
                   </div>
-                  <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold border shrink-0 ${bm.colorTheme.pillBg} ${bm.colorTheme.pillText}`}>
-                    {bm.severityPill}
+                  <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold border shrink-0 whitespace-nowrap ${bm.colorTheme.pillBg} ${bm.colorTheme.pillText}`}>
+                    {lang === 'hi' ? bm.severityPillHi : bm.severityPill}
                   </span>
                 </div>
 
-                <div className="text-[11px] text-slate-300 font-medium mb-1">
-                  {bm.name} ({bm.age}y, {bm.gender}) • <span className="text-slate-400 font-mono text-[10px]">{lang === 'hi' ? bm.badgeHi : bm.badge}</span>
+                {/* Sample Patient Context */}
+                <div className="text-xs text-slate-300 font-medium">
+                  Sample Patient: <span className="text-white font-semibold">{bm.name}</span> ({bm.age}y, {bm.gender})
                 </div>
 
-                <p className="text-[11px] text-slate-400 leading-relaxed mb-3">
-                  {bm.summary}
-                </p>
+                {/* Plain 1-Line Vision Meaning & Next Step */}
+                <div className="p-3 rounded-xl bg-slate-950/60 border border-white/5 space-y-1.5 text-xs leading-relaxed">
+                  <p className="text-slate-200 font-medium">
+                    {bm.finding}
+                  </p>
+                  <p className="text-slate-400">
+                    <span className="text-sky-300 font-semibold">Next step:</span> {bm.actionTip}
+                  </p>
+                </div>
               </div>
 
               <button
                 type="button"
                 disabled={Boolean(localAnalyzing || isLoading)}
                 onClick={() => handleRunSample(bm)}
-                className={`w-full py-2.5 px-3 rounded-xl font-heading font-bold text-xs flex items-center justify-center space-x-2 transition shadow ${
+                className={`w-full py-2.5 px-4 rounded-xl font-bold text-xs sm:text-sm flex items-center justify-center space-x-2 transition shadow ${
                   isCardLoading
                     ? 'bg-sky-400 text-slate-950'
-                    : 'bg-slate-900/90 hover:bg-slate-800 text-white border border-slate-700 hover:border-sky-400 active:scale-95'
+                    : 'bg-slate-900/95 hover:bg-slate-800 text-white border border-slate-700 hover:border-sky-400 active:scale-[0.99]'
                 }`}
               >
                 {isCardLoading ? (
                   <>
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-slate-950" />
-                    <span>Analyzing In-Memory...</span>
+                    <RefreshCw className="w-4 h-4 animate-spin text-slate-950" />
+                    <span>Opening Sample...</span>
                   </>
                 ) : (
                   <>
-                    <PlayCircle className="w-3.5 h-3.5 text-sky-400" />
-                    <span>Run Diagnostic Scan</span>
+                    <span>Test This Sample</span>
+                    <ArrowRight className="w-4 h-4 text-sky-400" />
                   </>
                 )}
               </button>
@@ -685,22 +685,22 @@ export const DemoModeView: React.FC<DemoModeViewProps> = ({
         })}
       </div>
 
-      {/* Render IQA Rejection Alert if Blurry Sample chosen */}
+      {/* Render Quality Rejection Alert if Blurry Sample chosen */}
       {iqaRejection && (
         <div className="glass-panel p-6 sm:p-8 border-2 border-rose-500/70 bg-rose-950/40 rounded-2xl shadow-2xl flex flex-col items-center justify-center text-center space-y-4 pop-in">
           <div className="w-14 h-14 rounded-2xl bg-rose-900/60 border border-rose-500/80 flex items-center justify-center text-rose-300 shadow-[0_0_24px_rgba(244,63,94,0.4)]">
             <ShieldAlert className="w-8 h-8 text-rose-400" />
           </div>
-          <div className="max-w-md space-y-2">
-            <h3 className="font-heading font-black text-base text-rose-200 uppercase tracking-wide">
-              Quality Check Failed: Retinal Scan Unreadable / Non-Retinal
+          <div className="max-w-lg space-y-2">
+            <h3 className="font-bold text-base sm:text-lg text-rose-200">
+              Photo Too Blurry or Dark — Retake Needed
             </h3>
-            <p className="text-xs text-rose-300/90 leading-relaxed font-medium">
+            <p className="text-xs sm:text-sm text-rose-200/90 leading-relaxed">
               {iqaRejection}
             </p>
             <div className="pt-2">
-              <span className="inline-block px-3 py-1 rounded-full text-xs font-bold bg-emerald-950/80 text-emerald-300 border border-emerald-500/40">
-                ₹0 Waived — Zero-Charge Billing Protection Active
+              <span className="inline-block px-3.5 py-1 rounded-full text-xs font-bold bg-emerald-950/80 text-emerald-300 border border-emerald-500/40">
+                ₹0 Charged — Automatic Quality Protection Active
               </span>
             </div>
           </div>
@@ -712,8 +712,8 @@ export const DemoModeView: React.FC<DemoModeViewProps> = ({
         <div className="pt-4 border-t border-sky-500/20 space-y-4">
           <div className="flex items-center space-x-2">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 inline-block" />
-            <h2 className="font-heading font-black text-lg text-white">
-              {lang === 'hi' ? 'डेमो विश्लेषण परिणाम (Diagnostic Results)' : 'Demo Diagnostic Results & Visualizer'}
+            <h2 className="font-bold text-lg text-white">
+              {lang === 'hi' ? 'सैंपल स्कैन परिणाम' : 'Sample Eye Scan Result'}
             </h2>
           </div>
           <DiagnosticStudio

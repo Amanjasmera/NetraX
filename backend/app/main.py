@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from app.config import UPLOAD_DIR, REPORT_DIR
 from app.api.routes_screenings import router as screenings_router
 from app.api.routes_doctor import router as doctor_router
 from app.api.routes_doctor_portal import router as doctor_portal_router
-from app.api.routes_health import router as health_router
+from app.api.routes_health import router as health_router, health_check
 from app.api.routes_auth import router as auth_router
 from app.routers.reviews import router as reviews_router
 
@@ -38,10 +39,26 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS configuration for React frontend
+# CORS configuration for React frontend (explicit dev origins + optional EC2/env overrides)
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+extra_cors_origins = [
+    origin.strip()
+    for origin in os.environ.get("CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+ALLOWED_CORS_ORIGINS = list(dict.fromkeys(DEFAULT_CORS_ORIGINS + extra_cors_origins))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -55,8 +72,15 @@ app.include_router(auth_router, prefix="/api/v1")
 app.include_router(doctor_portal_router, prefix="/api")
 app.include_router(doctor_portal_router, prefix="/api/v1")
 app.include_router(doctor_router, prefix="/api/v1")
+app.include_router(health_router, prefix="/api")
 app.include_router(health_router, prefix="/api/v1")
 app.include_router(reviews_router, prefix="/api/v1")
+
+
+@app.get("/health", include_in_schema=False)
+def root_health_check():
+    """Root alias for health check."""
+    return health_check()
 
 # Static frontend assets directory
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"

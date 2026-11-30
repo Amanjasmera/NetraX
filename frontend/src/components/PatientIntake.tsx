@@ -4,16 +4,11 @@ import {
   Calendar,
   Users,
   Eye,
-  Activity,
+  Phone,
+  Mail,
   ArrowRight,
-  ShieldCheck,
-  CheckCircle2,
-  FileCheck2,
-  HeartPulse,
-  AlertCircle,
+  Check,
   Sparkles,
-  Stethoscope,
-  Info
 } from 'lucide-react';
 import { Language, translations } from '../utils/language';
 
@@ -22,6 +17,8 @@ export interface ActivePatientState {
   age: number;
   gender: string;
   eyeSide: 'RIGHT' | 'LEFT';
+  phone?: string;
+  email?: string;
   historyItems: string[];
   historyNote: string;
   symptomsItems: string[];
@@ -46,10 +43,10 @@ const HISTORY_OPTIONS = [
 
 const SYMPTOM_OPTIONS = [
   { id: 'blurred_vision', labelEn: 'Blurred Vision', labelHi: 'धुंधला दिखना' },
-  { id: 'floaters', labelEn: 'Floaters / Black Spots', labelHi: 'काले धब्बे / तैरते कीड़े' },
+  { id: 'floaters', labelEn: 'Floaters / Black Spots', labelHi: 'काले धब्बे' },
   { id: 'eye_pain', labelEn: 'Eye Pain or Strain', labelHi: 'आँख में दर्द / खिंचाव' },
   { id: 'night_vision', labelEn: 'Difficulty in Low Light', labelHi: 'कम रोशनी में कम दिखना' },
-  { id: 'routine_checkup', labelEn: 'Routine Camp Checkup (No Issue)', labelHi: 'नियमित शिविर जांच (कोई दिक्कत नहीं)' },
+  { id: 'routine_checkup', labelEn: 'No Current Symptoms (Routine Checkup)', labelHi: 'नियमित जांच (कोई दिक्कत नहीं)' },
 ];
 
 export const PatientIntake: React.FC<PatientIntakeProps> = ({
@@ -60,28 +57,22 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
 }) => {
   const t = translations[lang];
 
-  const [name, setName] = useState(initialPatient.name || 'Rajesh Sharma');
-  const [age, setAge] = useState(initialPatient.age || 58);
+  const [name, setName] = useState(initialPatient.name || '');
+  const [age, setAge] = useState(initialPatient.age > 0 ? String(initialPatient.age) : '');
   const [gender, setGender] = useState(initialPatient.gender || 'Male');
   const [eyeSide, setEyeSide] = useState<'RIGHT' | 'LEFT'>(initialPatient.eyeSide || 'RIGHT');
+  const [phone, setPhone] = useState(initialPatient.phone || '');
+  const [email, setEmail] = useState(initialPatient.email || '');
 
-  const [historyItems, setHistoryItems] = useState<string[]>(
-    initialPatient.historyItems && initialPatient.historyItems.length > 0
-      ? initialPatient.historyItems
-      : ['Diabetes (Type 1 or 2)']
-  );
-  const [historyNote, setHistoryNote] = useState(initialPatient.historyNote || '7 yrs, on medication');
+  const [historyItems, setHistoryItems] = useState<string[]>(initialPatient.historyItems || []);
+  const [historyNote, setHistoryNote] = useState(initialPatient.historyNote || '');
 
-  const [symptomsItems, setSymptomsItems] = useState<string[]>(
-    initialPatient.symptomsItems && initialPatient.symptomsItems.length > 0
-      ? initialPatient.symptomsItems
-      : ['Blurred Vision']
-  );
+  const [symptomsItems, setSymptomsItems] = useState<string[]>(initialPatient.symptomsItems || []);
   const [symptomsNote, setSymptomsNote] = useState(initialPatient.symptomsNote || '');
 
   const toggleHistoryItem = (itemLabel: string) => {
     if (itemLabel.includes('No Known') || itemLabel.includes('कोई बीमारी नहीं')) {
-      setHistoryItems([itemLabel]);
+      setHistoryItems(historyItems.includes(itemLabel) ? [] : [itemLabel]);
       return;
     }
     const filtered = historyItems.filter((i) => !i.includes('No Known') && !i.includes('कोई बीमारी नहीं'));
@@ -94,7 +85,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
 
   const toggleSymptomItem = (itemLabel: string) => {
     if (itemLabel.includes('Routine') || itemLabel.includes('नियमित')) {
-      setSymptomsItems([itemLabel]);
+      setSymptomsItems(symptomsItems.includes(itemLabel) ? [] : [itemLabel]);
       return;
     }
     const filtered = symptomsItems.filter((i) => !i.includes('Routine') && !i.includes('नियमित'));
@@ -108,20 +99,24 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
-    // Construct clinical combinedHistory for backend compatibility
-    const historyPart = historyItems.join(', ') + (historyNote.trim() ? ` (${historyNote.trim()})` : '');
-    const symptomPart = symptomsItems.join(', ') + (symptomsNote.trim() ? ` [${symptomsNote.trim()}]` : '');
-    const combinedHistory = `${historyPart || 'No Prior Medical History'} • Symptoms: ${symptomPart || 'None reported'}`;
+    const parsedAge = Math.min(120, Math.max(1, parseInt(age, 10) || 45));
+    const historyBase = historyItems.length > 0 ? historyItems.join(', ') : 'Not specified';
+    const historyPart = historyNote.trim() ? `${historyBase} (${historyNote.trim()})` : historyBase;
+    const symptomBase = symptomsItems.length > 0 ? symptomsItems.join(', ') : 'None reported';
+    const symptomPart = symptomsNote.trim() ? `${symptomBase} (${symptomsNote.trim()})` : symptomBase;
+    const combinedHistory = `${historyPart} • Symptoms: ${symptomPart}`;
 
     const updated: ActivePatientState = {
-      name: name.trim() || 'Anonymous Patient',
-      age: Number(age) || 50,
+      name: name.trim(),
+      age: parsedAge,
       gender,
       eyeSide,
+      phone: phone.trim(),
+      email: email.trim(),
       historyItems,
-      historyNote,
+      historyNote: historyNote.trim(),
       symptomsItems,
-      symptomsNote,
+      symptomsNote: symptomsNote.trim(),
       combinedHistory,
     };
 
@@ -129,37 +124,32 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
   };
 
   return (
-    <div className="max-w-3xl mx-auto space-y-6 pop-in">
-      {/* Onboarding Header Banner */}
-      <div className="glass-panel p-6 sm:p-7 rounded-2xl border border-sky-500/30 bg-slate-950/80 shadow-2xl relative overflow-hidden">
+    <div className="max-w-3xl mx-auto w-full space-y-6 pop-in">
+      {/* Header Banner */}
+      <div className="glass-panel p-6 sm:p-7 rounded-2xl border border-sky-500/25 bg-[#0a1324]/90 shadow-2xl relative overflow-hidden">
         <div className="absolute top-0 right-0 w-48 h-48 bg-sky-500/10 rounded-full blur-3xl pointer-events-none" />
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center space-x-2 mb-1.5">
-              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                STEP 1 OF 2 • {lang === 'hi' ? 'मरीज़ पंजीकरण' : 'PATIENT INTAKE'}
-              </span>
-              <span className="text-[10px] font-mono text-emerald-400 flex items-center space-x-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block animate-ping" />
-                <span>{lang === 'hi' ? 'शिविर ऑपरेटर मोड' : 'Rural Health Camp Mode'}</span>
-              </span>
-            </div>
-            <h1 className="font-heading font-black text-xl sm:text-2xl text-white">
-              {lang === 'hi' ? 'मरीज़ की जानकारी (New Patient Checkup)' : 'New Patient Checkup (मरीज़ की जानकारी)'}
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 relative z-10">
+          <div className="min-w-0 space-y-1.5">
+            <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/30">
+              {lang === 'hi' ? 'चरण 1 / 2 • मरीज़ पंजीकरण' : 'Step 1 of 2 • Patient Intake'}
+            </span>
+            <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
+              {lang === 'hi' ? 'नया मरीज़ चेकअप' : 'New Patient Checkup'}
             </h1>
-            <p className="text-xs sm:text-sm text-slate-300/90 mt-1 leading-relaxed">
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
               {lang === 'hi'
-                ? 'आँख की फोटो लेने से पहले मरीज की मूल जानकारी और बीमारी का इतिहास दर्ज करें।'
-                : 'Fill in basic patient details and eye history before taking the eye photo.'}
+                ? 'आँख का स्कैन शुरू करने से पहले मरीज़ का विवरण और स्वास्थ्य इतिहास दर्ज करें।'
+                : 'Enter patient details and health history before starting the eye scan.'}
             </p>
           </div>
 
           <button
             type="button"
             onClick={onSwitchToDemo}
-            className="shrink-0 flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-slate-900 border border-sky-500/30 text-sky-300 hover:text-white hover:border-sky-400 text-xs font-bold transition shadow-sm self-start sm:self-auto"
+            className="shrink-0 flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-slate-900/90 border border-sky-500/30 text-sky-300 hover:text-white hover:border-sky-400 text-xs font-bold transition shadow-sm self-start sm:self-center"
           >
-            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+            <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>{lang === 'hi' ? 'डेमो मोड खोलें' : 'Try Demo Mode'}</span>
           </button>
         </div>
@@ -167,63 +157,67 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
 
       {/* Main Intake Form */}
       <form onSubmit={handleSubmit} className="space-y-6">
-        {/* Section 1: Demographics */}
-        <div className="glass-panel p-5 sm:p-6 rounded-2xl border border-sky-500/20 bg-slate-950/70 shadow-xl space-y-4">
-          <div className="flex items-center space-x-2.5 pb-3 border-b border-sky-500/15">
-            <div className="w-7 h-7 rounded-lg bg-sky-500/20 text-sky-400 border border-sky-500/40 flex items-center justify-center font-heading font-bold text-xs">
+        {/* Section 1: Patient Details */}
+        <div className="glass-panel p-6 rounded-2xl border border-sky-500/20 bg-[#0a1324]/80 shadow-xl space-y-5">
+          <div className="flex items-center space-x-3 pb-3.5 border-b border-white/10">
+            <div className="w-7 h-7 rounded-lg bg-sky-500/20 text-sky-300 border border-sky-500/40 flex items-center justify-center font-bold text-xs shrink-0">
               1
             </div>
-            <h2 className="font-heading font-bold text-sm sm:text-base text-white">
-              {lang === 'hi' ? '1. मरीज का विवरण (नाम और उम्र)' : '1. Patient Details (नाम और उम्र)'}
+            <h2 className="font-bold text-base text-white tracking-tight">
+              {lang === 'hi' ? '1. मरीज़ का विवरण' : '1. Patient Details'}
             </h2>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             {/* Full Name */}
             <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-slate-300 mb-1 flex items-center space-x-1.5">
-                <User className="w-3.5 h-3.5 text-sky-400" />
-                <span>{lang === 'hi' ? 'मरीज का पूरा नाम' : 'Patient Full Name'}</span>
+              <label htmlFor="patient-full-name" className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center space-x-1.5">
+                <User className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span>{lang === 'hi' ? 'मरीज़ का पूरा नाम' : 'Full Name'}</span>
                 <span className="text-rose-400">*</span>
               </label>
               <input
+                id="patient-full-name"
                 type="text"
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="e.g. Ramesh Kumar Patel"
-                className="w-full px-4 py-2.5 min-h-[44px] bg-slate-900/90 border border-sky-500/25 focus:border-sky-400 rounded-xl text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-sky-400/30 transition-all font-medium"
+                className="w-full px-4 py-2.5 min-h-[44px] bg-slate-950/80 border border-slate-700/80 focus:border-sky-400 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-sky-400/25 transition-all"
               />
             </div>
 
             {/* Age */}
             <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1 flex items-center space-x-1.5">
-                <Calendar className="w-3.5 h-3.5 text-sky-400" />
+              <label htmlFor="patient-age" className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center space-x-1.5">
+                <Calendar className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                 <span>{lang === 'hi' ? 'उम्र (वर्ष)' : 'Age (Years)'}</span>
                 <span className="text-rose-400">*</span>
               </label>
               <input
+                id="patient-age"
                 type="number"
                 required
                 min={1}
                 max={120}
                 value={age}
-                onChange={(e) => setAge(Number(e.target.value))}
-                className="w-full px-4 py-2.5 min-h-[44px] bg-slate-900/90 border border-sky-500/25 focus:border-sky-400 rounded-xl text-xs sm:text-sm text-white focus:outline-none focus:ring-2 focus:ring-sky-400/30 transition-all font-medium"
+                onChange={(e) => setAge(e.target.value)}
+                placeholder="e.g. 54"
+                className="w-full px-4 py-2.5 min-h-[44px] bg-slate-950/80 border border-slate-700/80 focus:border-sky-400 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-sky-400/25 transition-all"
               />
             </div>
 
             {/* Gender */}
             <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1 flex items-center space-x-1.5">
-                <Users className="w-3.5 h-3.5 text-sky-400" />
+              <label htmlFor="patient-gender" className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center space-x-1.5">
+                <Users className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                 <span>{lang === 'hi' ? 'लिंग' : 'Gender'}</span>
               </label>
               <select
+                id="patient-gender"
                 value={gender}
                 onChange={(e) => setGender(e.target.value)}
-                className="w-full px-4 py-2.5 min-h-[44px] bg-slate-900/90 border border-sky-500/25 focus:border-sky-400 rounded-xl text-xs sm:text-sm text-white focus:outline-none focus:ring-2 focus:ring-sky-400/30 transition-all font-medium cursor-pointer"
+                className="w-full px-4 py-2.5 min-h-[44px] bg-slate-950/80 border border-slate-700/80 focus:border-sky-400 rounded-xl text-sm text-white focus:outline-none focus:ring-2 focus:ring-sky-400/25 transition-all cursor-pointer"
               >
                 <option value="Male">{t.male}</option>
                 <option value="Female">{t.female}</option>
@@ -231,63 +225,101 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
               </select>
             </div>
 
+            {/* Phone Number (Optional) */}
+            <div>
+              <label htmlFor="patient-phone" className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center space-x-1.5">
+                <Phone className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span>{lang === 'hi' ? 'मोबाइल नंबर (वैकल्पिक)' : 'Phone Number (Optional)'}</span>
+              </label>
+              <input
+                id="patient-phone"
+                type="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="e.g. +91 98XXXXXXXX"
+                className="w-full px-4 py-2.5 min-h-[44px] bg-slate-950/80 border border-slate-700/80 focus:border-sky-400 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-sky-400/25 transition-all"
+              />
+            </div>
+
+            {/* Email Address (Optional) */}
+            <div>
+              <label htmlFor="patient-email" className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center space-x-1.5">
+                <Mail className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span>{lang === 'hi' ? 'ईमेल (वैकल्पिक)' : 'Email Address (Optional)'}</span>
+              </label>
+              <input
+                id="patient-email"
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="e.g. patient@example.com"
+                className="w-full px-4 py-2.5 min-h-[44px] bg-slate-950/80 border border-slate-700/80 focus:border-sky-400 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-sky-400/25 transition-all"
+              />
+            </div>
+
             {/* Eye Side Selection */}
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-slate-300 mb-2 flex items-center justify-between">
-                <span className="flex items-center space-x-1.5">
-                  <Eye className="w-3.5 h-3.5 text-sky-400" />
-                  <span>{lang === 'hi' ? 'कौन सी आँख की जाँच करनी है?' : 'Which Eye to Check? (कौन सी आँख की जाँच करनी है?)'}</span>
+            <div className="sm:col-span-2 pt-1">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-semibold text-slate-300 flex items-center space-x-1.5">
+                  <Eye className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span>{lang === 'hi' ? 'कौन सी आँख की जाँच करनी है?' : 'Eye to Scan'}</span>
                   <span className="text-rose-400">*</span>
                 </span>
-                <span className="text-[11px] text-slate-400">Right Eye = OD, Left Eye = OS</span>
-              </label>
+                <span className="text-[11px] text-slate-400">
+                  {lang === 'hi' ? 'जाँची जाने वाली आँख चुनें' : 'Select the eye being photographed'}
+                </span>
+              </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <button
                   type="button"
                   onClick={() => setEyeSide('RIGHT')}
-                  className={`py-3 px-4 min-h-[48px] rounded-xl border text-xs sm:text-sm font-bold transition-all flex items-center justify-center space-x-2.5 ${eyeSide === 'RIGHT'
-                      ? 'bg-sky-500/25 border-sky-400 text-sky-200 shadow-[0_0_18px_rgba(56,189,248,0.35)] ring-2 ring-sky-400'
-                      : 'bg-slate-900/70 border-slate-700/60 text-slate-400 hover:text-white hover:border-slate-600'
-                    }`}
+                  title="Right Eye (Oculus Dexter / OD)"
+                  className={`py-3 px-4 min-h-[46px] rounded-xl border text-xs sm:text-sm font-bold transition-all flex items-center justify-center space-x-2.5 ${
+                    eyeSide === 'RIGHT'
+                      ? 'bg-sky-500/20 border-sky-400 text-white ring-1 ring-sky-400 shadow-[0_0_14px_rgba(56,189,248,0.22)]'
+                      : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                  }`}
                 >
-                  <span className="w-3 h-3 rounded-full bg-sky-400 shadow-[0_0_8px_#38bdf8]" />
-                  <span>{lang === 'hi' ? 'दाईं आँख (Right Eye - OD)' : 'Right Eye (दाईं आँख)'}</span>
+                  <span className={`w-2.5 h-2.5 rounded-full ${eyeSide === 'RIGHT' ? 'bg-sky-400' : 'bg-slate-600'}`} />
+                  <span>{lang === 'hi' ? 'दाईं आँख' : 'Right Eye'}</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setEyeSide('LEFT')}
-                  className={`py-3 px-4 min-h-[48px] rounded-xl border text-xs sm:text-sm font-bold transition-all flex items-center justify-center space-x-2.5 ${eyeSide === 'LEFT'
-                      ? 'bg-sky-500/25 border-sky-400 text-sky-200 shadow-[0_0_18px_rgba(56,189,248,0.35)] ring-2 ring-sky-400'
-                      : 'bg-slate-900/70 border-slate-700/60 text-slate-400 hover:text-white hover:border-slate-600'
-                    }`}
+                  title="Left Eye (Oculus Sinister / OS)"
+                  className={`py-3 px-4 min-h-[46px] rounded-xl border text-xs sm:text-sm font-bold transition-all flex items-center justify-center space-x-2.5 ${
+                    eyeSide === 'LEFT'
+                      ? 'bg-sky-500/20 border-sky-400 text-white ring-1 ring-sky-400 shadow-[0_0_14px_rgba(56,189,248,0.22)]'
+                      : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                  }`}
                 >
-                  <span className="w-3 h-3 rounded-full bg-sky-400 shadow-[0_0_8px_#38bdf8]" />
-                  <span>{lang === 'hi' ? 'बाईं आँख (Left Eye - OS)' : 'Left Eye (बाईं आँख)'}</span>
+                  <span className={`w-2.5 h-2.5 rounded-full ${eyeSide === 'LEFT' ? 'bg-sky-400' : 'bg-slate-600'}`} />
+                  <span>{lang === 'hi' ? 'बाईं आँख' : 'Left Eye'}</span>
                 </button>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Section 2: Previous Medical & Eye History */}
-        <div className="glass-panel p-5 sm:p-6 rounded-2xl border border-sky-500/20 bg-slate-950/70 shadow-xl space-y-4">
-          <div className="flex items-center space-x-2.5 pb-3 border-b border-sky-500/15">
-            <div className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-400 border border-amber-500/40 flex items-center justify-center font-heading font-bold text-xs">
+        {/* Section 2: Health & Eye History */}
+        <div className="glass-panel p-6 rounded-2xl border border-sky-500/20 bg-[#0a1324]/80 shadow-xl space-y-4">
+          <div className="flex items-center space-x-3 pb-3.5 border-b border-white/10">
+            <div className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center justify-center font-bold text-xs shrink-0">
               2
             </div>
             <div>
-              <h2 className="font-heading font-bold text-sm sm:text-base text-white">
-                {lang === 'hi' ? '2. पुरानी बीमारी या आँख की तकलीफ़ (Health & Eye History)' : '2. Health & Eye History (पुरानी बीमारी या आँख की तकलीफ़)'}
+              <h2 className="font-bold text-base text-white tracking-tight">
+                {lang === 'hi' ? '2. स्वास्थ्य एवं आँख का इतिहास' : '2. Health & Eye History'}
               </h2>
-              <p className="text-[11px] text-slate-400 font-medium">
-                {lang === 'hi' ? 'पहले कोई बीमारी या आँख का इलाज हुआ है?' : 'Pehle koi bimari ya aankh ka ilaj hua hai? (Past medical conditions & eye surgeries)'}
+              <p className="text-xs text-slate-400 mt-0.5">
+                {lang === 'hi' ? 'पहले से मौजूद बीमारियाँ या आँख के इलाज चुनें (वैकल्पिक)' : 'Select any existing medical conditions or prior eye treatments (optional)'}
               </p>
             </div>
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {HISTORY_OPTIONS.map((opt) => {
                 const isChecked = historyItems.some((i) => i.includes(opt.labelEn) || i.includes(opt.labelHi));
@@ -296,56 +328,60 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
                     key={opt.id}
                     type="button"
                     onClick={() => toggleHistoryItem(lang === 'hi' ? opt.labelHi : opt.labelEn)}
-                    className={`p-3 rounded-xl border text-left text-xs font-semibold transition-all flex items-center justify-between ${isChecked
-                        ? 'bg-amber-950/35 border-amber-400 text-amber-200 ring-1 ring-amber-400/60 shadow-[0_0_12px_rgba(245,158,11,0.2)]'
-                        : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
-                      }`}
+                    className={`min-h-[44px] px-3.5 py-2.5 rounded-xl border text-left text-xs sm:text-[13px] font-semibold transition-all flex items-center justify-between gap-2 ${
+                      isChecked
+                        ? 'bg-amber-500/15 border-amber-400 text-amber-100 ring-1 ring-amber-400/60'
+                        : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                    }`}
                   >
                     <span>{lang === 'hi' ? opt.labelHi : opt.labelEn}</span>
                     <span
-                      className={`w-4 h-4 rounded flex items-center justify-center border text-[10px] ${isChecked ? 'bg-amber-500 border-amber-400 text-slate-950 font-black' : 'border-slate-700'
-                        }`}
+                      className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition-colors ${
+                        isChecked
+                          ? 'bg-amber-400 border-amber-400 text-slate-950'
+                          : 'border-slate-600 bg-slate-900'
+                      }`}
                     >
-                      {isChecked ? '✓' : ''}
+                      {isChecked && <Check className="w-3 h-3 stroke-[3]" />}
                     </span>
                   </button>
                 );
               })}
             </div>
 
-            {/* Optional History Note */}
             <div>
-              <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                {lang === 'hi' ? 'अतिरिक्त टिप्पणी / दवाएं (वैकल्पिक):' : 'Additional History Details (Optional):'}
+              <label htmlFor="history-note" className="block text-xs font-medium text-slate-400 mb-1.5">
+                {lang === 'hi' ? 'अतिरिक्त जानकारी या दवाएं (वैकल्पिक)' : 'Additional Notes or Medications (Optional)'}
               </label>
               <input
+                id="history-note"
                 type="text"
                 value={historyNote}
                 onChange={(e) => setHistoryNote(e.target.value)}
-                placeholder="e.g. 7 years diabetic, HbA1c 8.1%, taking metformin"
-                className="w-full px-3.5 py-2 bg-slate-900/90 border border-slate-800 focus:border-amber-400 rounded-xl text-xs text-white placeholder-slate-600 focus:outline-none focus:ring-1 focus:ring-amber-400 transition"
+                placeholder="e.g. Diabetes for 7 years, taking metformin"
+                className="w-full px-4 py-2.5 min-h-[42px] bg-slate-950/80 border border-slate-800 focus:border-amber-400 rounded-xl text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-400/20 transition"
               />
             </div>
           </div>
         </div>
 
         {/* Section 3: Current Symptoms */}
-        <div className="glass-panel p-5 sm:p-6 rounded-2xl border border-sky-500/20 bg-slate-950/70 shadow-xl space-y-4">
-          <div className="flex items-center space-x-2.5 pb-3 border-b border-sky-500/15">
-            <div className="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 flex items-center justify-center font-heading font-bold text-xs">
+        <div className="glass-panel p-6 rounded-2xl border border-sky-500/20 bg-[#0a1324]/80 shadow-xl space-y-4">
+          <div className="flex items-center space-x-3 pb-3.5 border-b border-white/10">
+            <div className="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 flex items-center justify-center font-bold text-xs shrink-0">
               3
             </div>
             <div>
-              <h2 className="font-heading font-bold text-sm sm:text-base text-white">
-                {lang === 'hi' ? '3. अभी की समस्या या लक्षण (Current Symptoms)' : '3. Current Symptoms (अभी क्या दिक्कत हो रही है?)'}
+              <h2 className="font-bold text-base text-white tracking-tight">
+                {lang === 'hi' ? '3. वर्तमान लक्षण' : '3. Current Symptoms'}
               </h2>
-              <p className="text-[11px] text-slate-400 font-medium">
-                {lang === 'hi' ? 'अभी क्या दिक्कत हो रही है?' : 'Abhi kya dikkat ho rahi hai? (Current vision symptoms or checkup)'}
+              <p className="text-xs text-slate-400 mt-0.5">
+                {lang === 'hi' ? 'अभी दिखने वाली कोई आँख की समस्या चुनें (वैकल्पिक)' : 'Select any vision symptoms the patient is noticing (optional)'}
               </p>
             </div>
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {SYMPTOM_OPTIONS.map((opt) => {
                 const isChecked = symptomsItems.some((i) => i.includes(opt.labelEn) || i.includes(opt.labelHi));
@@ -354,56 +390,60 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
                     key={opt.id}
                     type="button"
                     onClick={() => toggleSymptomItem(lang === 'hi' ? opt.labelHi : opt.labelEn)}
-                    className={`p-3 rounded-xl border text-left text-xs font-semibold transition-all flex items-center justify-between ${isChecked
-                        ? 'bg-emerald-950/35 border-emerald-400 text-emerald-200 ring-1 ring-emerald-400/60 shadow-[0_0_12px_rgba(16,185,129,0.2)]'
-                        : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
-                      }`}
+                    className={`min-h-[44px] px-3.5 py-2.5 rounded-xl border text-left text-xs sm:text-[13px] font-semibold transition-all flex items-center justify-between gap-2 ${
+                      isChecked
+                        ? 'bg-emerald-500/15 border-emerald-400 text-emerald-100 ring-1 ring-emerald-400/60'
+                        : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                    }`}
                   >
                     <span>{lang === 'hi' ? opt.labelHi : opt.labelEn}</span>
                     <span
-                      className={`w-4 h-4 rounded flex items-center justify-center border text-[10px] ${isChecked ? 'bg-emerald-500 border-emerald-400 text-slate-950 font-black' : 'border-slate-700'
-                        }`}
+                      className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition-colors ${
+                        isChecked
+                          ? 'bg-emerald-400 border-emerald-400 text-slate-950'
+                          : 'border-slate-600 bg-slate-900'
+                      }`}
                     >
-                      {isChecked ? '✓' : ''}
+                      {isChecked && <Check className="w-3 h-3 stroke-[3]" />}
                     </span>
                   </button>
                 );
               })}
             </div>
 
-            {/* Optional Symptoms Note */}
             <div>
-              <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                {lang === 'hi' ? 'लक्षणों का विवरण / कब से है (वैकल्पिक):' : 'Symptoms Duration or Notes (Optional):'}
+              <label htmlFor="symptoms-note" className="block text-xs font-medium text-slate-400 mb-1.5">
+                {lang === 'hi' ? 'लक्षण कब से हैं या अन्य विवरण (वैकल्पिक)' : 'Symptom Duration or Notes (Optional)'}
               </label>
               <input
+                id="symptoms-note"
                 type="text"
                 value={symptomsNote}
                 onChange={(e) => setSymptomsNote(e.target.value)}
-                placeholder="e.g. Mild blurring for last 3 months, worse in morning"
-                className="w-full px-3.5 py-2 bg-slate-900/90 border border-slate-800 focus:border-emerald-400 rounded-xl text-xs text-white placeholder-slate-600 focus:outline-none focus:ring-1 focus:ring-emerald-400 transition"
+                placeholder="e.g. Mild blurriness for the last 2 months"
+                className="w-full px-4 py-2.5 min-h-[42px] bg-slate-950/80 border border-slate-800 focus:border-emerald-400 rounded-xl text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-400/20 transition"
               />
             </div>
           </div>
         </div>
 
-        {/* Primary Action Button: Save & Go to Diagnostic Scan */}
-        <div className="pt-2">
+        {/* Clean Submit Bar */}
+        <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-5 rounded-2xl bg-[#0a1324]/90 border border-sky-500/20">
+          <p className="text-xs text-slate-400 leading-relaxed">
+            {lang === 'hi'
+              ? 'अगला कदम: आँख की फोटो अपलोड कर एआई जाँच प्राप्त करें।'
+              : 'Next: Upload or capture the eye photo for an instant AI screening.'}
+          </p>
+
           <button
             type="submit"
-            className="w-full min-h-[52px] py-4 px-6 rounded-xl font-heading font-black text-sm tracking-wide flex items-center justify-center space-x-2.5 transition-all shadow-2xl btn-shimmer text-slate-950 active:scale-[0.99]"
+            className="px-6 py-3 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-500 hover:from-sky-400 hover:to-cyan-400 text-slate-950 font-bold text-sm transition-all shadow-[0_0_20px_rgba(56,189,248,0.28)] active:scale-[0.99] flex items-center justify-center space-x-2 shrink-0"
           >
-            <ShieldCheck className="w-5 h-5 text-slate-950" />
-            <span>{lang === 'hi' ? 'विवरण सहेजें एवं स्कैन पर जाएं →' : 'Save Patient Details & Go to Diagnostic Scan →'}</span>
+            <span>{lang === 'hi' ? 'सहेजें और स्कैन पर जाएं' : 'Save & Continue to Eye Scan'}</span>
+            <ArrowRight className="w-4 h-4" />
           </button>
-          <p className="text-center text-[11px] text-slate-400 mt-2.5">
-            {lang === 'hi'
-              ? 'अगले चरण में फंडस फोटो अपलोड कर एआई द्वारा 15 सेकंड में जांच की जाएगी।'
-              : 'Next step: Upload fundus eye photograph for instant 15-second AI diabetic retinopathy screening.'}
-          </p>
         </div>
       </form>
     </div>
   );
 };
-

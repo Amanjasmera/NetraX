@@ -32,7 +32,9 @@ class ScreeningService:
         eye_side: str = "RIGHT",
         diabetes_history: str = "Type 2 Diabetes",
         symptoms: Optional[str] = None,
-        uploaded_by_id: Optional[int] = None
+        uploaded_by_id: Optional[int] = None,
+        patient_phone: Optional[str] = None,
+        patient_email: Optional[str] = None
     ) -> Dict[str, Any]:
         screening_id = str(uuid.uuid4())
 
@@ -141,6 +143,9 @@ class ScreeningService:
         normalized_eye = "Right Eye (OD)" if eye_side in ("RIGHT", "Right Eye (OD)") else "Left Eye (OS)"
         approval_status = "MANUAL_REVIEW_REQUIRED" if requires_manual_doctor_review else "AUTO_APPROVED"
 
+        clean_phone = (patient_phone.strip() or None) if isinstance(patient_phone, str) else None
+        clean_email = (patient_email.strip() or None) if isinstance(patient_email, str) else None
+
         screening = Screening(
             record_id=screening_id,
             patient_id=patient.id,
@@ -156,6 +161,10 @@ class ScreeningService:
             approval_status=approval_status,
             clinician_notes=None,
             uploaded_by_id=uploaded_by_id,
+            patient_phone=clean_phone,
+            patient_email=clean_email,
+            review_requested=True,
+            review_status="PENDING_REVIEW",
             raw_image_url=raw_url,
             heatmap_image_url=heatmap_url,
             raw_image_path=str(raw_path),

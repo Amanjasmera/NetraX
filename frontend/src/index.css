@@ -15,17 +15,36 @@
 }
 
 @layer base {
+  html,
   body {
     background-color: var(--bg);
     color: var(--fg);
     font-family: 'Manrope', 'Noto Sans Devanagari', system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
-    overflow-x: hidden;
+    overflow-x: clip;
+    max-width: 100%;
   }
 
-  h1, h2, h3, .font-heading {
-    font-family: 'Unbounded', sans-serif;
+  .font-heading {
+    font-family: 'Unbounded', 'Manrope', sans-serif;
   }
+}
+
+/* Clinical Form Input Utility */
+.clinical-input {
+  background-color: rgba(4, 12, 24, 0.85);
+  border: 1px solid rgba(70, 170, 255, 0.28);
+  border-radius: 0.75rem;
+  color: #eaf3ff;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.clinical-input::placeholder {
+  color: #64748b;
+}
+.clinical-input:focus {
+  outline: none;
+  border-color: #35b6ff;
+  box-shadow: 0 0 0 2px rgba(53, 182, 255, 0.2);
 }
 
 /* Glassmorphism Card Utility */

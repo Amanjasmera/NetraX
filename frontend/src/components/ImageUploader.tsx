@@ -100,10 +100,23 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
 
     const formData = new FormData();
     formData.append('file', selectedFile);
-    formData.append('patient_name', patient.name);
-    formData.append('age', patient.age.toString());
-    formData.append('gender', patient.gender);
-    formData.append('diabetes_history', patient.combinedHistory || 'Routine Screening');
+    formData.append('patient_name', patient.name?.trim() || 'Patient Screening');
+    formData.append('age', (patient.age || 45).toString());
+    formData.append('gender', patient.gender || 'Male');
+    formData.append('diabetes_history', patient.combinedHistory || 'Not specified');
+    const symptomSummary = [
+      ...(patient.symptomsItems || []),
+      ...(patient.symptomsNote?.trim() ? [patient.symptomsNote.trim()] : []),
+    ].join(', ');
+    if (symptomSummary) {
+      formData.append('symptoms', symptomSummary);
+    }
+    if (patient.phone?.trim()) {
+      formData.append('patient_phone', patient.phone.trim());
+    }
+    if (patient.email?.trim()) {
+      formData.append('patient_email', patient.email.trim());
+    }
     formData.append('eye_side', patient.eyeSide);
 
     onAnalyze(formData);
@@ -133,14 +146,14 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex items-center space-x-2 flex-wrap gap-y-1">
-              <span className="font-heading font-black text-sm text-white tracking-wide truncate">
-                {patient.name}
+              <span className="font-bold text-sm text-white tracking-wide truncate">
+                {patient.name?.trim() || 'Patient Details Not Entered'}
               </span>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700">
-                {patient.age}y • {patient.gender}
+                {patient.age > 0 ? `${patient.age}y` : 'Age N/A'} • {patient.gender || 'Male'}
               </span>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40">
-                {patient.eyeSide === 'RIGHT' ? 'Right Eye (OD)' : 'Left Eye (OS)'}
+                {patient.eyeSide === 'RIGHT' ? 'Right Eye' : 'Left Eye'}
               </span>
             </div>
 
@@ -178,21 +191,21 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
       {/* 2. RETINAL FUNDUS IMAGE UPLOAD DROPZONE */}
       <div className="glass-panel p-4 sm:p-5 shadow-2xl relative overflow-hidden rounded-2xl border border-sky-500/25 bg-slate-950/70">
         <div className="flex items-center justify-between pb-3 border-b border-sky-500/15 mb-3.5">
-          <div className="flex items-center space-x-2">
-            <div className="w-7 h-7 rounded-lg bg-sky-500/20 text-sky-400 border border-sky-500/40 flex items-center justify-center font-heading font-bold text-xs">
+          <div className="flex items-center space-x-2.5">
+            <div className="w-7 h-7 rounded-lg bg-sky-500/20 text-sky-400 border border-sky-500/40 flex items-center justify-center font-bold text-xs">
               <Upload className="w-3.5 h-3.5" />
             </div>
             <div>
-              <h3 className="font-heading font-bold text-xs sm:text-sm text-white">
-                {lang === 'hi' ? 'रेटिना फोटो अपलोड' : 'Retinal Fundus Photo Intake'}
+              <h3 className="font-bold text-sm text-white">
+                {lang === 'hi' ? 'रेटिना फोटो अपलोड' : 'Upload Retinal Photo'}
               </h3>
-              <p className="text-[11px] text-slate-400">
-                {lang === 'hi' ? 'फंडस कैमरा इमेज चुनें' : 'Upload scan for ' + (patient.eyeSide === 'RIGHT' ? 'Right Eye (OD)' : 'Left Eye (OS)')}
+              <p className="text-xs text-slate-400">
+                {lang === 'hi' ? 'फंडस कैमरा इमेज चुनें' : 'Scanning ' + (patient.eyeSide === 'RIGHT' ? 'Right Eye' : 'Left Eye')}
               </p>
             </div>
           </div>
-          <span className="text-[10px] font-mono text-emerald-400 font-semibold bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/25">
-            Zero-Charge IQA
+          <span className="text-[11px] text-emerald-300 font-semibold bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/25">
+            Free Quality Check
           </span>
         </div>
 
@@ -395,34 +408,34 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
         )}
       </div>
 
-      {/* 3. PRIMARY CTA: ANALYZE RETINAL MICROVASCULATURE */}
+      {/* 3. PRIMARY CTA: RUN EYE SCAN */}
       <form onSubmit={handleSubmit} className="pt-1">
         <button
           type="submit"
           disabled={!selectedFile || isLoading}
-          className={`w-full min-h-[52px] py-3.5 px-6 rounded-xl font-heading font-black text-sm tracking-wide flex items-center justify-center space-x-2.5 transition-all shadow-xl active:scale-[0.98] ${
+          className={`w-full py-3 px-5 rounded-xl font-bold text-sm flex items-center justify-center space-x-2 transition-all active:scale-[0.99] ${
             !selectedFile || isLoading
-              ? 'bg-slate-900 border border-slate-800 text-slate-500 cursor-not-allowed shadow-none'
-              : 'btn-shimmer text-slate-950 font-black shadow-[0_0_24px_rgba(56,189,248,0.4)] hover:shadow-[0_0_32px_rgba(56,189,248,0.65)]'
+              ? 'bg-slate-900 border border-slate-800 text-slate-500 cursor-not-allowed'
+              : 'bg-gradient-to-r from-sky-500 to-cyan-500 hover:from-sky-400 hover:to-cyan-400 text-slate-950 shadow-lg shadow-sky-500/20'
           }`}
         >
           {isLoading ? (
             <div className="flex flex-col items-center justify-center space-y-1 text-slate-950">
               <div className="flex items-center space-x-2">
                 <RefreshCw className="w-4 h-4 animate-spin text-slate-950" />
-                <span className="font-bold text-xs uppercase tracking-wider">
-                  {lang === 'hi' ? 'एआई विश्लेषण प्रगति पर है' : 'Analyzing Retinal Scan...'}
+                <span className="font-bold text-xs">
+                  {lang === 'hi' ? 'एआई विश्लेषण प्रगति पर है' : 'Analyzing Eye Scan...'}
                 </span>
               </div>
-              <p className="text-[11px] font-sans font-medium text-slate-900/90 animate-pulse">
+              <p className="text-[11px] font-medium text-slate-900/90 animate-pulse">
                 {lang === 'hi' ? SCAN_STAGES_HI[scanStageIndex] : SCAN_STAGES_EN[scanStageIndex]}
               </p>
             </div>
           ) : (
             <div className="flex items-center space-x-2">
-              <Camera className="w-5 h-5 text-slate-950" />
-              <span>{lang === 'hi' ? 'रेटिना सूक्ष्मरक्तवाहिका जांच करें' : 'Analyze Retinal Microvasculature'}</span>
-              <ChevronRight className="w-4 h-4 text-slate-950/80 group-hover:translate-x-0.5 transition-transform" />
+              <Camera className="w-4 h-4 text-slate-950" />
+              <span>{lang === 'hi' ? 'आँख की जांच शुरू करें' : 'Run Eye Scan'}</span>
+              <ChevronRight className="w-4 h-4 text-slate-950/80" />
             </div>
           )}
         </button>

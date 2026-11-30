@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { ScreeningDetail } from '../types';
 import { Language, translations } from '../utils/language';
-import { submitDoctorReview, signOffScreening } from '../services/api';
+import { submitDoctorReview, signOffScreening, getScreeningDetail, getStoredUser, resolveAssetUrl } from '../services/api';
 import { SeverityBadge } from './SeverityBadge';
 
 interface DoctorReviewModalProps {
@@ -30,20 +30,19 @@ export const DoctorReviewModal: React.FC<DoctorReviewModalProps> = ({
     ? screening.doctor_review.confirmed_grade
     : aiGrade;
 
+  const storedUser = getStoredUser();
   const [doctorName, setDoctorName] = useState(
-    screening.doctor_review?.doctor_name || 'Dr. Sunita Kulkarni, MD'
+    screening.doctor_review?.doctor_name || storedUser?.full_name || ''
   );
   const [doctorLicense, setDoctorLicense] = useState(
-    screening.doctor_review?.doctor_license || 'MCI-OPH-8842'
+    screening.doctor_review?.doctor_license || storedUser?.license_id || ''
   );
   const [selectedGrade, setSelectedGrade] = useState<number>(currentConfirmedGrade);
   const [referralAdvice, setReferralAdvice] = useState(
-    screening.doctor_review?.referral_recommendation ||
-      'Refer to vitreoretinal specialist for dilated biomicroscopy & OCT.'
+    screening.doctor_review?.referral_recommendation || ''
   );
   const [clinicalNotes, setClinicalNotes] = useState(
-    screening.doctor_review?.clinical_notes ||
-      'Confirmed presence of multiple microaneurysms and hard exudates in temporal quadrant.'
+    screening.doctor_review?.clinical_notes || screening.doctor_suggestion || ''
   );
   const [datasetTag, setDatasetTag] = useState(DEFAULT_ACTIVE_TAG);
   const [showGradcam, setShowGradcam] = useState(true);
@@ -54,7 +53,8 @@ export const DoctorReviewModal: React.FC<DoctorReviewModalProps> = ({
   const p = screening.patient;
   const pred = screening.prediction;
   const lesions = screening.lesions;
-  const baseImageUrl = screening.preprocessed_image_url || screening.raw_image_url;
+  const baseImageUrl = resolveAssetUrl(screening.preprocessed_image_url || screening.raw_image_url);
+  const gradcamImgUrl = resolveAssetUrl(pred?.gradcam_url || screening.heatmap_image_url);
 
   const handleConfirmAi = () => {
     setSelectedGrade(aiGrade);
@@ -81,8 +81,7 @@ export const DoctorReviewModal: React.FC<DoctorReviewModalProps> = ({
       });
 
       // Fetch the updated screening record from backend
-      const res = await fetch(`/api/v1/screenings/${recId}`);
-      const updated = await res.json();
+      const updated = await getScreeningDetail(recId);
       onSuccess(updated);
       onClose();
     } catch (err: any) {
@@ -175,9 +174,9 @@ export const DoctorReviewModal: React.FC<DoctorReviewModalProps> = ({
                   alt="Fundus"
                   className="max-h-[240px] w-auto object-contain select-none rounded-xl"
                 />
-                {showGradcam && pred?.gradcam_url && (
+                {showGradcam && gradcamImgUrl && (
                   <img
-                    src={pred.gradcam_url}
+                    src={gradcamImgUrl}
                     alt="Grad-CAM"
                     className="absolute inset-0 w-full h-full object-contain pointer-events-none mix-blend-screen opacity-70"
                   />

@@ -15,8 +15,60 @@ import {
   ClinicDevice
 } from '../types';
 
-export const BACKEND_URL = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+const rawEnvUrl = (import.meta.env.VITE_API_URL || '').trim();
+const cleanEnvUrl = rawEnvUrl && rawEnvUrl !== 'undefined' && rawEnvUrl !== 'null' ? rawEnvUrl : '';
+export const BACKEND_URL = (
+  cleanEnvUrl || (import.meta.env.DEV ? 'http://127.0.0.1:8000' : '')
+).replace(/\/$/, '');
 export const API_BASE = BACKEND_URL ? `${BACKEND_URL}/api/v1` : '/api/v1';
+
+async function safeFetch(input: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(input, init);
+  } catch (err: any) {
+    if (err?.name === 'TypeError' || /failed to fetch|network/i.test(String(err?.message || ''))) {
+      throw new Error(
+        `Unable to reach the NETRA X server at ${BACKEND_URL || window.location.origin}. Please check that the backend is running.`
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * Resolves backend-served relative paths (e.g. /api/v1/files/... or /api/v1/screenings/.../report.pdf)
+ * against BACKEND_URL when configured, while keeping frontend /samples/ assets relative.
+ */
+export function resolveAssetUrl(path?: string | null): string | undefined {
+  if (!path) return undefined;
+  if (
+    path.startsWith('http://') ||
+    path.startsWith('https://') ||
+    path.startsWith('data:') ||
+    path.startsWith('blob:') ||
+    path.startsWith('/samples/')
+  ) {
+    return path;
+  }
+  if (BACKEND_URL && path.startsWith('/')) {
+    return `${BACKEND_URL}${path}`;
+  }
+  return path;
+}
+
+export function isRightEyeSide(eyeSide?: string | null): boolean {
+  if (!eyeSide) return true;
+  const normalized = eyeSide.toUpperCase();
+  return normalized === 'RIGHT' || normalized.includes('RIGHT') || normalized.includes('(OD)');
+}
+
+export function formatEyeSideLabel(eyeSide?: string | null, lang: 'en' | 'hi' = 'en'): string {
+  const right = isRightEyeSide(eyeSide);
+  if (lang === 'hi') {
+    return right ? 'दाहिनी आँख (Right Eye - OD)' : 'बाईं आँख (Left Eye - OS)';
+  }
+  return right ? 'Right Eye (OD)' : 'Left Eye (OS)';
+}
 
 // =====================================================================
 // AUTHENTICATION STORAGE & JWT HELPERS
@@ -80,7 +132,7 @@ export function getAuthHeaders(): Record<string, string> {
 
 export async function uploadAndAnalyzeScreening(formData: FormData): Promise<ScreeningDetail> {
   const headers = getAuthHeaders();
-  const res = await fetch(`${API_BASE}/screenings/analyze`, {
+  const res = await safeFetch(`${API_BASE}/screenings/analyze`, {
     method: 'POST',
     headers,
     body: formData,
@@ -95,7 +147,7 @@ export async function uploadAndAnalyzeScreening(formData: FormData): Promise<Scr
 export async function precheckIqa(file: File): Promise<IqaResult> {
   const formData = new FormData();
   formData.append('file', file);
-  const res = await fetch(`${API_BASE}/screenings/iqa-check`, {
+  const res = await safeFetch(`${API_BASE}/screenings/iqa-check`, {
     method: 'POST',
     body: formData,
   });
@@ -107,7 +159,7 @@ export async function precheckIqa(file: File): Promise<IqaResult> {
 
 export async function getScreeningDetail(id: string): Promise<ScreeningDetail> {
   const headers = getAuthHeaders();
-  const res = await fetch(`${API_BASE}/screenings/${id}`, { headers });
+  const res = await safeFetch(`${API_BASE}/screenings/${id}`, { headers });
   if (!res.ok) {
     throw new Error(`Screening not found: ${id}`);
   }
@@ -115,15 +167,15 @@ export async function getScreeningDetail(id: string): Promise<ScreeningDetail> {
 }
 
 export async function listScreenings(page = 1, limit = 20, urgency?: string): Promise<{ total: number; items: ScreeningListItem[] }> {
-  const origin = BACKEND_URL || window.location.origin;
-  const url = new URL(`${origin}/api/v1/screenings`);
-  url.searchParams.append('page', page.toString());
-  url.searchParams.append('limit', limit.toString());
+  const params = new URLSearchParams({
+    page: page.toString(),
+    limit: limit.toString(),
+  });
   if (urgency) {
-    url.searchParams.append('urgency', urgency);
+    params.append('urgency', urgency);
   }
   const headers = getAuthHeaders();
-  const res = await fetch(url.toString(), { headers });
+  const res = await safeFetch(`${API_BASE}/screenings?${params.toString()}`, { headers });
   if (!res.ok) {
     throw new Error('Failed to fetch screenings');
   }
@@ -168,20 +220,20 @@ export async function listPostgresScreenings(
   icdrGrade?: number,
   urgency?: string
 ): Promise<{ total: number; page: number; limit: number; items: ScreeningListItem[] }> {
-  const origin = BACKEND_URL || window.location.origin;
-  const url = new URL(`${origin}/api/screenings`);
-  url.searchParams.append('page', page.toString());
-  url.searchParams.append('limit', limit.toString());
+  const params = new URLSearchParams({
+    page: page.toString(),
+    limit: limit.toString(),
+  });
   if (name) {
-    url.searchParams.append('name', name);
+    params.append('name', name);
   }
   if (icdrGrade !== undefined && icdrGrade !== null) {
-    url.searchParams.append('icdr_grade', icdrGrade.toString());
+    params.append('icdr_grade', icdrGrade.toString());
   }
   if (urgency) {
-    url.searchParams.append('urgency', urgency);
+    params.append('urgency', urgency);
   }
-  const res = await fetch(url.toString(), { headers: getAuthHeaders() });
+  const res = await safeFetch(`${API_BASE}/screenings?${params.toString()}`, { headers: getAuthHeaders() });
   if (!res.ok) {
     throw new Error('Failed to fetch screenings from database');
   }
@@ -215,7 +267,7 @@ export async function submitDoctorReview(
 }
 
 export async function getActiveLearningStats(tag?: string): Promise<any> {
-  const url = tag ? `${API_BASE}/active-learning/stats?tag=${encodeURIComponent(tag)}` : `${API_BASE}/active-learning/stats`;
+  const url = tag ? `${API_BASE}/screenings/active-learning/stats?tag=${encodeURIComponent(tag)}` : `${API_BASE}/screenings/active-learning/stats`;
   const res = await fetch(url, { headers: getAuthHeaders() });
   if (!res.ok) {
     throw new Error('Failed to fetch active learning stats');
@@ -224,7 +276,7 @@ export async function getActiveLearningStats(tag?: string): Promise<any> {
 }
 
 export async function exportActiveLearningManifest(tag?: string): Promise<any> {
-  const url = tag ? `${API_BASE}/active-learning/export?tag=${encodeURIComponent(tag)}` : `${API_BASE}/active-learning/export`;
+  const url = tag ? `${API_BASE}/screenings/active-learning/export?tag=${encodeURIComponent(tag)}` : `${API_BASE}/screenings/active-learning/export`;
   const res = await fetch(url, { headers: getAuthHeaders() });
   if (!res.ok) {
     throw new Error('Failed to export active learning manifest');
@@ -260,7 +312,7 @@ export async function loginUser(
     payload.role = role.toLowerCase();
   }
 
-  const res = await fetch(`${API_BASE}/auth/login`, {
+  const res = await safeFetch(`${API_BASE}/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -304,7 +356,7 @@ export async function registerUser(data: {
     role: data.role.toLowerCase()
   };
 
-  const res = await fetch(`${API_BASE}/auth/register`, {
+  const res = await safeFetch(`${API_BASE}/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -336,7 +388,7 @@ export async function registerUser(data: {
 }
 
 export async function updateUserProfile(data: UserProfileUpdateRequest, token: string): Promise<AuthSession> {
-  const res = await fetch(`${API_BASE}/auth/profile`, {
+  const res = await safeFetch(`${API_BASE}/auth/profile`, {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
@@ -375,7 +427,7 @@ export async function getCurrentUserProfile(): Promise<UserProfile | null> {
 }
 
 export async function demoSwitchRole(role: string): Promise<AuthSession> {
-  const res = await fetch(`${API_BASE}/auth/demo-switch?role=${encodeURIComponent(role)}`, {
+  const res = await safeFetch(`${API_BASE}/auth/demo-switch?role=${encodeURIComponent(role)}`, {
     method: 'POST',
   });
   if (!res.ok) {
@@ -421,7 +473,7 @@ export async function requestDoctorReview(
 }
 
 export async function getDoctorStats(): Promise<DoctorStats> {
-  const res = await fetch(`${API_BASE}/doctor/stats`, {
+  const res = await safeFetch(`${API_BASE}/doctor/stats`, {
     headers: {
       ...getAuthHeaders()
     }
@@ -451,7 +503,7 @@ export async function getDoctorQueue(
 
   const queryString = params.toString();
   const url = queryString ? `${API_BASE}/doctor/queue?${queryString}` : `${API_BASE}/doctor/queue`;
-  const res = await fetch(url, {
+  const res = await safeFetch(url, {
     headers: {
       ...getAuthHeaders()
     }

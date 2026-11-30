@@ -12,21 +12,41 @@ import {
 } from '../types';
 import { 
   getDoctorStats, getDoctorQueue, submitDoctorPortalReview, getUserRole, getStoredUser,
-  getDoctorDevices, registerDoctorDevice, deleteDoctorDevice, captureDeviceEyeImage
+  getDoctorDevices, registerDoctorDevice, deleteDoctorDevice, captureDeviceEyeImage,
+  resolveAssetUrl
 } from '../services/api';
 
 interface DoctorPortalProps {
+  activeSection?: 'queue' | 'machine-capture';
+  onSectionChange?: (section: 'queue' | 'machine-capture') => void;
+  onPendingCountChange?: (count: number) => void;
   onNavigateHome?: () => void;
   onOpenLoginModal?: () => void;
 }
 
+const URGENCY_LABELS: Record<string, string> = {
+  ROUTINE: 'Routine Screening',
+  NON_URGENT: 'Follow-Up Advised',
+  URGENT: 'Urgent Referral',
+  CRITICAL: 'Immediate Care (<24h)',
+  RETAKE: 'Retake Needed',
+};
+
+const formatUrgencyLabel = (raw?: string | null): string => {
+  if (!raw) return 'Routine Screening';
+  return URGENCY_LABELS[raw.toUpperCase()] || raw;
+};
+
 export const DoctorPortal: React.FC<DoctorPortalProps> = ({
+  activeSection,
+  onSectionChange,
+  onPendingCountChange,
   onNavigateHome,
   onOpenLoginModal
 }) => {
   const currentRole = (getUserRole() || '').toLowerCase();
   const currentUser: UserProfile | null = getStoredUser();
-  const isDoctor = currentRole === 'doctor';
+  const isDoctor = ['doctor', 'clinician', 'admin'].includes(currentRole);
 
   // Statistics
   const [stats, setStats] = useState<DoctorStats>({
@@ -62,12 +82,25 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const [confirmedGrade, setConfirmedGrade] = useState<number>(0);
   const [actionStatus, setActionStatus] = useState<string>('REVIEWED');
   const [doctorSuggestion, setDoctorSuggestion] = useState<string>('');
-  const [clinicContact, setClinicContact] = useState<string>('+91 9988776655 (District Eye Hospital Helpline)');
+  const [clinicContact, setClinicContact] = useState<string>('');
   const [submittingReview, setSubmittingReview] = useState<boolean>(false);
   const [submitSuccess, setSubmitSuccess] = useState<boolean>(false);
+  const [reviewFormError, setReviewFormError] = useState<string | null>(null);
+  const [isEditingReview, setIsEditingReview] = useState<boolean>(false);
 
-  // Top Level Doctor Portal Tab: 'queue' vs 'machine-capture'
-  const [portalTab, setPortalTab] = useState<'queue' | 'machine-capture'>('queue');
+  const isCaseSignedOff = (item: DoctorQueueItem | null): boolean =>
+    Boolean(
+      item &&
+        (item.review_status === 'REVIEWED' || item.review_status === 'URGENT_FOLLOWUP')
+    );
+
+  // Sync section tab with dedicated top Doctor navbar
+  const [internalPortalTab, setInternalPortalTab] = useState<'queue' | 'machine-capture'>(activeSection || 'queue');
+  const portalTab = activeSection ?? internalPortalTab;
+  const setPortalTab = (next: 'queue' | 'machine-capture') => {
+    setInternalPortalTab(next);
+    onSectionChange?.(next);
+  };
 
   // Clinic Devices State
   const [devices, setDevices] = useState<ClinicDevice[]>([]);
@@ -90,7 +123,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const [capturedPreviewUrl, setCapturedPreviewUrl] = useState<string | null>(null);
 
   // Live Retinal Patient Demographics
-  const [capturePatientName, setCapturePatientName] = useState<string>('Walk-in Patient');
+  const [capturePatientName, setCapturePatientName] = useState<string>('');
+  const [capturePatientPhone, setCapturePatientPhone] = useState<string>('');
   const [capturePatientAge, setCapturePatientAge] = useState<number>(55);
   const [capturePatientGender, setCapturePatientGender] = useState<string>('Male');
   const [captureEyeSide, setCaptureEyeSide] = useState<'Right Eye (OD)' | 'Left Eye (OS)'>('Right Eye (OD)');
@@ -105,6 +139,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       setStatsLoading(true);
       const data = await getDoctorStats();
       setStats(data);
+      onPendingCountChange?.(data.pending_reviews);
     } catch (err: any) {
       console.warn('Could not load doctor stats:', err.message);
     } finally {
@@ -146,6 +181,29 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
     }
   }, [isDoctor, statusFilter, gradeFilter]);
 
+  const searchMountedRef = useRef(false);
+  useEffect(() => {
+    if (!searchMountedRef.current) {
+      searchMountedRef.current = true;
+      return;
+    }
+    if (!isDoctor) return;
+    const timer = window.setTimeout(() => {
+      loadQueue();
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchTerm]);
+
+  useEffect(() => {
+    if (!isDoctor) return;
+    if (portalTab === 'machine-capture') {
+      loadDevices();
+      enumerateCameras();
+    } else {
+      stopCamera();
+    }
+  }, [isDoctor, portalTab]);
+
   // Synchronize form when selected case changes
   useEffect(() => {
     if (selectedCase) {
@@ -155,11 +213,18 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       );
       setDecisionMode(isOverridden ? 'override' : 'agree');
       setConfirmedGrade(selectedCase.doctor_final_grade ?? selectedCase.icdr_grade);
-      setActionStatus(selectedCase.icdr_grade >= 3 ? 'URGENT_FOLLOWUP' : 'REVIEWED');
-      setDoctorSuggestion(selectedCase.doctor_suggestion || '');
-      if (selectedCase.doctor_contact_info) {
-        setClinicContact(selectedCase.doctor_contact_info);
-      }
+      const existingReviewStatus =
+        selectedCase.review_status === 'URGENT_FOLLOWUP' || selectedCase.review_status === 'REVIEWED'
+          ? selectedCase.review_status
+          : selectedCase.icdr_grade >= 3
+          ? 'URGENT_FOLLOWUP'
+          : 'REVIEWED';
+      setActionStatus(existingReviewStatus);
+      const signed = isCaseSignedOff(selectedCase);
+      setDoctorSuggestion(signed ? (selectedCase.doctor_suggestion || '') : '');
+      setClinicContact(signed ? (selectedCase.doctor_contact_info || '') : '');
+      setIsEditingReview(false);
+      setReviewFormError(null);
       setSubmitSuccess(false);
       // Reset zoom and pan for new case inspection
       setZoom(1);
@@ -200,12 +265,13 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
     e.preventDefault();
     if (!selectedCase) return;
     if (!doctorSuggestion.trim()) {
-      alert('Please provide clinical recommendations / prescription for this patient.');
+      setReviewFormError('Please enter clinical guidance or referral instructions before signing off.');
       return;
     }
 
     try {
       setSubmittingReview(true);
+      setReviewFormError(null);
       const finalGrade = decisionMode === 'override' ? confirmedGrade : selectedCase.icdr_grade;
       const payload: DoctorReviewActionPayload = {
         doctor_suggestion: doctorSuggestion.trim(),
@@ -217,12 +283,27 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
 
       const res = await submitDoctorPortalReview(selectedCase.record_id, payload);
       setSubmitSuccess(true);
+      setIsEditingReview(false);
+      setSelectedCase((prev) =>
+        prev
+          ? {
+              ...prev,
+              review_status: res.review_status || actionStatus,
+              doctor_suggestion: res.doctor_suggestion || doctorSuggestion.trim(),
+              doctor_contact_info: res.doctor_contact_info || clinicContact.trim(),
+              doctor_final_grade: res.doctor_final_grade ?? finalGrade,
+              ai_overridden: res.ai_overridden ?? (finalGrade !== prev.icdr_grade),
+              reviewed_by_doctor_name: res.reviewed_by_doctor_name || currentUser?.full_name,
+              reviewed_at: res.reviewed_at || new Date().toISOString(),
+            }
+          : prev
+      );
 
       // Refresh list & stats
       await loadStats();
       await loadQueue();
     } catch (err: any) {
-      alert(err.message || 'Failed to submit review.');
+      setReviewFormError(err.message || 'Failed to submit clinical evaluation.');
     } finally {
       setSubmittingReview(false);
     }
@@ -377,16 +458,23 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
 
   const handleAnalyzeCapture = async () => {
     if (!capturedBlob) return;
+    if (!capturePatientName.trim()) {
+      setCaptureError('Please enter the patient full name before running AI analysis.');
+      return;
+    }
     try {
       setIsAnalyzingCapture(true);
       setCaptureError(null);
 
       const formData = new FormData();
       formData.append('file', capturedBlob, 'captured_retina.jpg');
-      formData.append('patient_name', capturePatientName.trim() || 'Walk-in Patient');
+      formData.append('patient_name', capturePatientName.trim());
       formData.append('patient_age', String(capturePatientAge || 50));
       formData.append('patient_gender', capturePatientGender);
       formData.append('eye_side', captureEyeSide);
+      if (capturePatientPhone.trim()) {
+        formData.append('patient_phone', capturePatientPhone.trim());
+      }
       if (selectedDeviceId !== '') {
         formData.append('device_id', String(selectedDeviceId));
       }
@@ -394,6 +482,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       const createdRecord = await captureDeviceEyeImage(formData);
       stopCamera();
       retakeFrame();
+      setCapturePatientName('');
+      setCapturePatientPhone('');
       await loadStats();
       const items = await getDoctorQueue('PENDING_REVIEW');
       setQueue(items);
@@ -465,829 +555,920 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   }
 
   return (
-    <div className="w-full max-w-7xl mx-auto px-4 py-6 space-y-6 animate-fade-in">
-      
-      {/* Clinician Portal Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-white/10">
-        <div>
-          <div className="flex items-center space-x-3">
-            <div className="p-2.5 rounded-2xl bg-teal-500/10 border border-teal-500/20 text-teal-400">
-              <Stethoscope className="w-6 h-6" />
+    <div className="w-full max-w-[1440px] mx-auto space-y-4 animate-fade-in">
+      {/* Compact Clinical Workspace Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 border-b border-white/10">
+        <div className="flex items-center space-x-3 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-400 flex items-center justify-center shrink-0">
+            <Stethoscope className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center flex-wrap gap-2">
+              <h1 className="text-base sm:text-lg font-semibold text-white tracking-tight">
+                {portalTab === 'machine-capture' ? 'Machine Capture Studio' : 'Doctor Review Queue'}
+              </h1>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-teal-500/15 text-teal-300 border border-teal-500/30">
+                Ophthalmology Workspace
+              </span>
             </div>
-            <div>
-              <div className="flex items-center space-x-2">
-                <h1 className="text-2xl font-black text-white font-heading tracking-tight">Doctor Portal</h1>
-                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-teal-500/20 text-teal-300 border border-teal-500/30">
-                  Clinician Mode
-                </span>
-              </div>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Active Clinician: <span className="text-white font-semibold">{currentUser?.full_name || 'Dr. Amit Roy, MS'}</span> {currentUser?.license_id && `(${currentUser.license_id})`}
-              </p>
-            </div>
+            <p className="text-xs text-slate-400 mt-0.5 truncate">
+              Clinician: <span className="text-slate-200 font-medium">{currentUser?.full_name || 'Ophthalmologist'}</span>
+              {currentUser?.license_id && <span className="text-slate-400"> • License {currentUser.license_id}</span>}
+            </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => { loadStats(); loadQueue(); }}
-          className="self-start md:self-auto flex items-center space-x-2 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-xs text-slate-300 hover:text-white transition-colors"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>Refresh Queue</span>
-        </button>
-      </div>
-
-      {/* Top Doctor Portal Section Switcher */}
-      <div className="flex items-center space-x-3 p-1.5 bg-slate-900/90 rounded-2xl border border-white/10 w-fit">
-        <button
-          type="button"
-          onClick={() => {
-            stopCamera();
-            setPortalTab('queue');
-          }}
-          className={`flex items-center space-x-2 px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
-            portalTab === 'queue'
-              ? 'bg-teal-500 text-slate-950 shadow-[0_0_15px_rgba(20,184,166,0.4)]'
-              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
-          }`}
-        >
-          <FileText className="w-4 h-4" />
-          <span>Review Queue & Triage</span>
-          {stats.pending_reviews > 0 && (
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-black bg-slate-950/20 text-slate-950">
-              {stats.pending_reviews}
-            </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {portalTab === 'queue' && (
+            <button
+              type="button"
+              onClick={() => {
+                loadStats();
+                loadQueue();
+              }}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-xs font-medium text-slate-200 hover:text-white transition"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>Refresh Queue</span>
+            </button>
           )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setPortalTab('machine-capture');
-            loadDevices();
-            enumerateCameras();
-          }}
-          className={`flex items-center space-x-2 px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
-            portalTab === 'machine-capture'
-              ? 'bg-sky-500 text-slate-950 shadow-[0_0_15px_rgba(56,189,248,0.4)]'
-              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
-          }`}
-        >
-          <Camera className="w-4 h-4" />
-          <span>📷 Machine Capture</span>
-          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-400/30">
-            Direct Fundus Cam
-          </span>
-        </button>
+        </div>
       </div>
 
       {portalTab === 'queue' && (
-        <div className="space-y-6">
-
-      {/* Top KPI Summary Bar (4 Cards) */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* KPI 1: Pending Reviews */}
-        <div className="p-5 rounded-2xl bg-[#0F172A] border border-amber-500/20 shadow-xl flex items-center justify-between">
-          <div>
-            <span className="text-xs text-slate-400 block mb-1 font-medium">Pending Reviews</span>
-            <div className="text-2xl font-black text-amber-400 font-mono">
-              {statsLoading ? '...' : stats.pending_reviews}
-            </div>
-            <span className="text-[10px] text-amber-300/80 mt-1 block">Awaiting sign-off</span>
-          </div>
-          <div className="p-3 rounded-xl bg-amber-500/10 text-amber-400">
-            <Clock className="w-6 h-6" />
-          </div>
-        </div>
-
-        {/* KPI 2: High Risk Cases */}
-        <div className="p-5 rounded-2xl bg-[#0F172A] border border-rose-500/20 shadow-xl flex items-center justify-between">
-          <div>
-            <span className="text-xs text-slate-400 block mb-1 font-medium">Urgent / High-Risk (Gr 3–4)</span>
-            <div className="text-2xl font-black text-rose-400 font-mono">
-              {statsLoading ? '...' : stats.high_risk_cases}
-            </div>
-            <span className="text-[10px] text-rose-300/80 mt-1 block">Severe / Proliferative</span>
-          </div>
-          <div className="p-3 rounded-xl bg-rose-500/10 text-rose-400">
-            <AlertTriangle className="w-6 h-6" />
-          </div>
-        </div>
-
-        {/* KPI 3: Completed Reviews */}
-        <div className="p-5 rounded-2xl bg-[#0F172A] border border-teal-500/20 shadow-xl flex items-center justify-between">
-          <div>
-            <span className="text-xs text-slate-400 block mb-1 font-medium">Completed Reviews</span>
-            <div className="text-2xl font-black text-teal-400 font-mono">
-              {statsLoading ? '...' : stats.completed_reviews}
-            </div>
-            <span className="text-[10px] text-teal-300/80 mt-1 block">Clinician verified</span>
-          </div>
-          <div className="p-3 rounded-xl bg-teal-500/10 text-teal-400">
-            <CheckCircle2 className="w-6 h-6" />
-          </div>
-        </div>
-
-        {/* KPI 4: Total Screenings */}
-        <div className="p-5 rounded-2xl bg-[#0F172A] border border-sky-500/20 shadow-xl flex items-center justify-between">
-          <div>
-            <span className="text-xs text-slate-400 block mb-1 font-medium">Total Clinic Screenings</span>
-            <div className="text-2xl font-black text-sky-400 font-mono">
-              {statsLoading ? '...' : stats.total_screenings}
-            </div>
-            <span className="text-[10px] text-sky-300/80 mt-1 block">All registered patients</span>
-          </div>
-          <div className="p-3 rounded-xl bg-sky-500/10 text-sky-400">
-            <Eye className="w-6 h-6" />
-          </div>
-        </div>
-      </div>
-
-      {/* Main 2-Column Clinical Workspace */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        
-        {/* LEFT COLUMN (4 Cols): Review Queue List */}
-        <div className="lg:col-span-4 bg-[#0F172A] border border-white/10 rounded-2xl p-4 shadow-xl space-y-4">
-          
-          {/* Filter Tabs */}
-          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-900 rounded-xl border border-white/5 text-xs font-medium">
+        <div className="space-y-4">
+          {/* Compact 4-Card KPI Summary Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <button
               type="button"
               onClick={() => setStatusFilter('PENDING_REVIEW')}
-              className={`py-2 px-2 rounded-lg transition-all text-center ${
+              className={`p-3.5 rounded-xl bg-[#0b1324] border text-left transition flex items-center justify-between gap-3 ${
                 statusFilter === 'PENDING_REVIEW'
-                  ? 'bg-amber-500 text-slate-950 font-bold shadow'
-                  : 'text-slate-400 hover:text-white'
+                  ? 'border-amber-400/50 shadow-md'
+                  : 'border-white/10 hover:border-amber-500/35'
               }`}
             >
-              Pending ({stats.pending_reviews})
+              <div className="min-w-0">
+                <span className="text-xs text-slate-400 block font-medium">Pending Reviews</span>
+                <div className="text-xl font-bold text-amber-300 tabular-nums mt-0.5">
+                  {statsLoading ? '—' : stats.pending_reviews}
+                </div>
+                <span className="text-[11px] text-slate-400 block">Awaiting sign-off</span>
+              </div>
+              <div className="p-2 rounded-xl bg-amber-500/10 text-amber-400 shrink-0">
+                <Clock className="w-4 h-4" />
+              </div>
             </button>
+
             <button
               type="button"
               onClick={() => setStatusFilter('HIGH_RISK')}
-              className={`py-2 px-2 rounded-lg transition-all text-center ${
+              className={`p-3.5 rounded-xl bg-[#0b1324] border text-left transition flex items-center justify-between gap-3 ${
                 statusFilter === 'HIGH_RISK'
-                  ? 'bg-rose-500 text-white font-bold shadow'
-                  : 'text-slate-400 hover:text-white'
+                  ? 'border-rose-400/50 shadow-md'
+                  : 'border-white/10 hover:border-rose-500/35'
               }`}
             >
-              High Risk ({stats.high_risk_cases})
+              <div className="min-w-0">
+                <span className="text-xs text-slate-400 block font-medium">Urgent / High-Risk</span>
+                <div className="text-xl font-bold text-rose-300 tabular-nums mt-0.5">
+                  {statsLoading ? '—' : stats.high_risk_cases}
+                </div>
+                <span className="text-[11px] text-slate-400 block">Stage 3–4 cases</span>
+              </div>
+              <div className="p-2 rounded-xl bg-rose-500/10 text-rose-400 shrink-0">
+                <AlertTriangle className="w-4 h-4" />
+              </div>
             </button>
+
             <button
               type="button"
               onClick={() => setStatusFilter('REVIEWED')}
-              className={`py-2 px-2 rounded-lg transition-all text-center ${
+              className={`p-3.5 rounded-xl bg-[#0b1324] border text-left transition flex items-center justify-between gap-3 ${
                 statusFilter === 'REVIEWED'
-                  ? 'bg-teal-500 text-slate-950 font-bold shadow'
-                  : 'text-slate-400 hover:text-white'
+                  ? 'border-teal-400/50 shadow-md'
+                  : 'border-white/10 hover:border-teal-500/35'
               }`}
             >
-              Reviewed ({stats.completed_reviews})
+              <div className="min-w-0">
+                <span className="text-xs text-slate-400 block font-medium">Completed Reviews</span>
+                <div className="text-xl font-bold text-teal-300 tabular-nums mt-0.5">
+                  {statsLoading ? '—' : stats.completed_reviews}
+                </div>
+                <span className="text-[11px] text-slate-400 block">Clinician signed</span>
+              </div>
+              <div className="p-2 rounded-xl bg-teal-500/10 text-teal-400 shrink-0">
+                <CheckCircle2 className="w-4 h-4" />
+              </div>
             </button>
+
             <button
               type="button"
               onClick={() => setStatusFilter('ALL')}
-              className={`py-2 px-2 rounded-lg transition-all text-center ${
+              className={`p-3.5 rounded-xl bg-[#0b1324] border text-left transition flex items-center justify-between gap-3 ${
                 statusFilter === 'ALL'
-                  ? 'bg-sky-500 text-slate-950 font-bold shadow'
-                  : 'text-slate-400 hover:text-white'
+                  ? 'border-sky-400/50 shadow-md'
+                  : 'border-white/10 hover:border-sky-500/35'
               }`}
             >
-              All Cases
+              <div className="min-w-0">
+                <span className="text-xs text-slate-400 block font-medium">Total Screenings</span>
+                <div className="text-xl font-bold text-sky-300 tabular-nums mt-0.5">
+                  {statsLoading ? '—' : stats.total_screenings}
+                </div>
+                <span className="text-[11px] text-slate-400 block">All patient records</span>
+              </div>
+              <div className="p-2 rounded-xl bg-sky-500/10 text-sky-400 shrink-0">
+                <Eye className="w-4 h-4" />
+              </div>
             </button>
           </div>
 
-          {/* Search & Severity Filter */}
-          <div className="space-y-2">
-            <div className="relative">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Search patient, phone, record..."
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter') loadQueue(); }}
-                className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-900 border border-white/5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
-              />
-            </div>
-
-            <div className="flex items-center justify-between text-xs text-slate-400 px-1">
-              <span>Severity Grade:</span>
-              <select
-                value={gradeFilter}
-                onChange={(e) => setGradeFilter(e.target.value)}
-                className="bg-slate-900 text-xs text-white border border-white/10 rounded-lg px-2 py-1 focus:outline-none"
-              >
-                <option value="ALL">All Grades (0-4)</option>
-                <option value="0">Grade 0 (Normal)</option>
-                <option value="1">Grade 1 (Mild)</option>
-                <option value="2">Grade 2 (Moderate)</option>
-                <option value="3">Grade 3 (Severe)</option>
-                <option value="4">Grade 4 (PDR)</option>
-              </select>
-            </div>
-          </div>
-
-          {/* Queue Items List */}
-          <div className="space-y-2 max-h-[560px] overflow-y-auto pr-1">
-            {loading ? (
-              <div className="text-center py-12 text-slate-400 text-xs space-y-2">
-                <RefreshCw className="w-5 h-5 animate-spin mx-auto text-teal-400" />
-                <p>Loading clinical cases...</p>
-              </div>
-            ) : queue.length === 0 ? (
-              <div className="text-center py-12 text-slate-400 text-xs space-y-2">
-                <CheckCircle2 className="w-8 h-8 text-teal-400 mx-auto opacity-40" />
-                <p className="font-medium text-slate-300">No cases in this queue.</p>
-                <p className="text-[11px] text-slate-500">All matched patient screenings have been handled.</p>
-              </div>
-            ) : (
-              queue.map((item) => {
-                const isSelected = selectedCase?.record_id === item.record_id;
-                const isUrgent = item.icdr_grade >= 3;
-                const isPending = item.review_status === 'PENDING_REVIEW';
-                const isCompleted = item.review_status === 'REVIEWED' || item.review_status === 'URGENT_FOLLOWUP';
-
-                return (
-                  <div
-                    key={item.record_id}
-                    onClick={() => setSelectedCase(item)}
-                    className={`p-3.5 rounded-xl border transition-all cursor-pointer ${
-                      isSelected
-                        ? 'bg-slate-800/90 border-teal-500/80 shadow-[0_0_15px_rgba(20,184,166,0.2)]'
-                        : 'bg-slate-900/60 border-white/5 hover:border-white/20 hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="font-semibold text-white text-xs flex items-center space-x-1.5">
-                          <span>{item.patient_name}</span>
-                          {item.age && (
-                            <span className="text-slate-400 font-normal">({item.age}y, {item.gender})</span>
-                          )}
-                        </div>
-                        <span className="text-[11px] text-slate-400 font-mono block mt-0.5">
-                          {item.eye_side}
-                        </span>
-                      </div>
-
-                      {/* Grade Badge */}
-                      <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
-                        item.icdr_grade === 0
-                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                          : item.icdr_grade <= 2
-                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                          : 'bg-rose-500/20 text-rose-300 border border-rose-500/30 animate-pulse'
-                      }`}>
-                        Stage {item.icdr_grade}
-                      </span>
-                    </div>
-
-                    <div className="mt-2 pt-2 border-t border-white/5 flex items-center justify-between text-[11px]">
-                      {isPending ? (
-                        <span className="flex items-center space-x-1 text-amber-400 font-medium">
-                          <Clock className="w-3 h-3" />
-                          <span>Review Requested</span>
-                        </span>
-                      ) : isCompleted ? (
-                        <span className="flex items-center space-x-1 text-teal-400 font-medium">
-                          <CheckCircle2 className="w-3 h-3" />
-                          <span>{item.review_status === 'URGENT_FOLLOWUP' ? 'Urgent Followup' : 'Reviewed'}</span>
-                        </span>
-                      ) : (
-                        <span className="text-slate-500">Scan Complete</span>
-                      )}
-
-                      {item.patient.phone && (
-                        <span className="text-slate-400 font-mono text-[10px]">
-                          📞 {item.patient.phone.slice(-5)}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-
-        {/* RIGHT COLUMN (8 Cols): Case Inspection & Action Workspace */}
-        <div className="lg:col-span-8 bg-[#0F172A] border border-white/10 rounded-2xl p-6 shadow-xl space-y-6">
-          {!selectedCase ? (
-            <div className="min-h-[500px] flex flex-col items-center justify-center text-center p-8 text-slate-400 space-y-3">
-              <Stethoscope className="w-12 h-12 text-slate-600" />
-              <h3 className="text-base font-semibold text-white">No Case Selected</h3>
-              <p className="text-xs max-w-sm text-slate-400 leading-relaxed">
-                Select a patient case from the review queue on the left to inspect fundus imaging, AI diagnostics, and provide clinical sign-off.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-6">
-              
-              {/* Patient Banner & Direct Contact Actions */}
-              <div className="p-4 rounded-xl bg-slate-900 border border-white/5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <div className="flex items-center space-x-2">
-                    <h2 className="text-lg font-bold text-white font-heading">{selectedCase.patient_name}</h2>
-                    {selectedCase.age && (
-                      <span className="text-xs text-slate-400">({selectedCase.age}y, {selectedCase.gender})</span>
-                    )}
-                    <span className="px-2 py-0.5 rounded-full bg-slate-800 text-[11px] font-mono text-teal-300">
-                      {selectedCase.eye_side}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-400 mt-1">
-                    Diabetes History: <span className="text-slate-200">{selectedCase.patient.diabetes_history || 'Type 2 Diabetes'}</span>
-                    {selectedCase.patient.symptoms && (
-                      <> • Symptoms: <span className="text-slate-200">{selectedCase.patient.symptoms}</span></>
-                    )}
-                  </p>
-                </div>
-
-                {/* Direct Patient Contact Actions (Call, WhatsApp, Email) */}
-                <div className="flex items-center gap-2 flex-wrap">
-                  {selectedCase.patient.phone ? (
-                    <>
-                      <a
-                        href={`tel:${selectedCase.patient.phone.replace(/[^0-9+]/g, '')}`}
-                        className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-teal-500/10 hover:bg-teal-500/20 border border-teal-500/30 text-teal-300 text-xs font-semibold transition-colors"
-                        title="Direct call patient"
-                      >
-                        <Phone className="w-3.5 h-3.5" />
-                        <span>Call</span>
-                      </a>
-                      <a
-                        href={`https://wa.me/${selectedCase.patient.phone.replace(/[^0-9]/g, '')}?text=Hello%20${encodeURIComponent(selectedCase.patient_name)},%20this%20is%20Dr.%20regarding%20your%20NETRA%20X%20retinal%20scan%20report.`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs font-semibold transition-colors"
-                        title="Send WhatsApp message"
-                      >
-                        <MessageSquare className="w-3.5 h-3.5" />
-                        <span>WhatsApp</span>
-                      </a>
-                    </>
-                  ) : (
-                    <span className="text-[11px] text-slate-500 italic">No phone provided</span>
-                  )}
-
-                  {selectedCase.patient.email && (
-                    <a
-                      href={`mailto:${selectedCase.patient.email}?subject=Retinal%20Screening%20Evaluation%20-%20NETRA%20X&body=Dear%20${encodeURIComponent(selectedCase.patient_name)},%0A%0ARegarding%20your%20screening%20for%20${encodeURIComponent(selectedCase.eye_side)}:`}
-                      className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-300 text-xs font-semibold transition-colors"
-                      title="Send email"
-                    >
-                      <Mail className="w-3.5 h-3.5" />
-                      <span>Email</span>
-                    </a>
-                  )}
-                </div>
-              </div>
-
-              {/* Retinal Fundus & Heatmap Visualizer with Interactive Zoom & Pan */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
-                    <div className="flex items-center space-x-2">
-                      <span>Clinical Inspection</span>
-                      <span className="font-mono text-[10px] text-teal-400 bg-teal-500/10 px-1.5 py-0.5 rounded border border-teal-500/20">
-                        {Math.round(zoom * 100)}%
-                      </span>
-                    </div>
-
-                    <div className="flex items-center space-x-1.5">
-                      {/* Zoom controls */}
-                      <div className="flex items-center space-x-0.5 bg-slate-900 p-0.5 rounded-lg border border-white/10 text-slate-300">
-                        <button
-                          type="button"
-                          onClick={handleZoomIn}
-                          disabled={zoom >= 3}
-                          className="p-1 rounded hover:bg-slate-800 hover:text-white disabled:opacity-40 transition"
-                          title="Zoom In (up to 3x)"
-                        >
-                          <ZoomIn className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleZoomOut}
-                          disabled={zoom <= 1}
-                          className="p-1 rounded hover:bg-slate-800 hover:text-white disabled:opacity-40 transition"
-                          title="Zoom Out"
-                        >
-                          <ZoomOut className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleResetZoom}
-                          disabled={zoom === 1 && pan.x === 0 && pan.y === 0}
-                          className="p-1 rounded hover:bg-slate-800 hover:text-white disabled:opacity-40 transition"
-                          title="Reset Zoom & Pan (1:1)"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-
-                      {/* Layer Switcher */}
-                      <div className="flex items-center space-x-0.5 bg-slate-900 p-0.5 rounded-lg border border-white/10">
-                        <button
-                          type="button"
-                          onClick={() => setViewLayer('normal')}
-                          className={`px-2 py-1 rounded text-[11px] transition ${
-                            viewLayer === 'normal' ? 'bg-slate-700 text-white font-bold' : 'text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          Normal
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setViewLayer('heatmap')}
-                          className={`px-2 py-1 rounded text-[11px] transition ${
-                            viewLayer === 'heatmap' ? 'bg-rose-500 text-white font-bold' : 'text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          Grad-CAM
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Interactive Viewport */}
-                  <div 
-                    onMouseDown={handleMouseDown}
-                    onMouseMove={handleMouseMove}
-                    onMouseUp={handleMouseUp}
-                    onMouseLeave={handleMouseLeave}
-                    className={`relative aspect-square rounded-2xl overflow-hidden bg-black border border-white/10 flex items-center justify-center select-none ${
-                      zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
-                    }`}
-                  >
-                    {viewLayer === 'normal' && selectedCase.raw_image_url ? (
-                      <img
-                        src={selectedCase.raw_image_url}
-                        alt="Retinal Fundus"
-                        draggable={false}
-                        style={{
-                          transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                          transition: isDragging ? 'none' : 'transform 0.15s ease-out'
-                        }}
-                        className="w-full h-full object-contain pointer-events-none"
-                      />
-                    ) : selectedCase.heatmap_image_url ? (
-                      <img
-                        src={selectedCase.heatmap_image_url}
-                        alt="Grad-CAM Saliency"
-                        draggable={false}
-                        style={{
-                          transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                          transition: isDragging ? 'none' : 'transform 0.15s ease-out'
-                        }}
-                        className="w-full h-full object-contain pointer-events-none"
-                      />
-                    ) : (
-                      <div className="text-slate-500 text-xs">No image asset available</div>
-                    )}
-
-                    {zoom > 1 && (
-                      <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/75 backdrop-blur-md text-[10px] text-slate-300 font-mono border border-white/10 pointer-events-none">
-                        Drag to pan across retina
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* AI Biomarkers & Diagnostics Summary */}
-                <div className="space-y-4 flex flex-col justify-between">
-                  <div className="space-y-3">
-                    <span className="text-xs font-bold uppercase tracking-wider text-slate-400 block">
-                      AI Diagnostic Metrics
-                    </span>
-
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="p-3 rounded-xl bg-slate-900 border border-white/5">
-                        <span className="text-slate-400 text-[10px] block">Model Grade</span>
-                        <span className="font-bold text-white text-sm">
-                          Stage {selectedCase.icdr_grade}: {selectedCase.stage_label}
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-xl bg-slate-900 border border-white/5">
-                        <span className="text-slate-400 text-[10px] block">Confidence</span>
-                        <span className="font-bold text-teal-400 text-sm">
-                          {(selectedCase.model_confidence * 100).toFixed(1)}%
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-xl bg-slate-900 border border-white/5">
-                        <span className="text-slate-400 text-[10px] block">Entropy / Uncertainty</span>
-                        <span className="font-bold text-sky-400 text-sm">
-                          {selectedCase.entropy.toFixed(3)}
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-xl bg-slate-900 border border-white/5">
-                        <span className="text-slate-400 text-[10px] block">Referral Urgency</span>
-                        <span className="font-bold text-amber-400 text-sm">
-                          {selectedCase.referral_urgency || 'ROUTINE'}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="p-3 rounded-xl bg-slate-900 border border-white/5 space-y-1.5">
-                      <span className="text-slate-400 text-[10px] block font-semibold">Detected Lesion Biomarkers</span>
-                      <div className="grid grid-cols-2 gap-2 text-xs">
-                        <div className="flex justify-between">
-                          <span className="text-slate-400">Hard Exudates:</span>
-                          <span className="font-mono text-white font-bold">{selectedCase.hard_exudates}</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-400">Soft Exudates:</span>
-                          <span className="font-mono text-white font-bold">{selectedCase.soft_exudates}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Submission Context */}
-                  <div className="p-3 rounded-xl bg-slate-950 border border-white/5 text-[11px] text-slate-400 space-y-1">
-                    <div className="flex justify-between">
-                      <span>Screening ID:</span>
-                      <span className="font-mono text-slate-300">{selectedCase.record_id.slice(0, 14)}...</span>
-                    </div>
-                    {selectedCase.created_at && (
-                      <div className="flex justify-between">
-                        <span>Recorded At:</span>
-                        <span className="text-slate-300">{new Date(selectedCase.created_at).toLocaleString()}</span>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* VERIFIED DIGITAL SIGN-OFF STAMP (Displayed if already reviewed or just submitted) */}
-              {(selectedCase.reviewed_by_doctor_name || selectedCase.review_status === 'REVIEWED' || selectedCase.review_status === 'URGENT_FOLLOWUP' || submitSuccess) && (
-                <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-950/50 via-teal-950/40 to-slate-900 border-2 border-emerald-500/50 text-white shadow-xl space-y-3 animate-fade-in">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-emerald-500/20 pb-2.5">
-                    <div className="flex items-center space-x-2.5">
-                      <div className="w-8 h-8 rounded-xl bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-400 shrink-0">
-                        <CheckCircle2 className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <div className="text-xs font-black text-emerald-400 uppercase tracking-wider flex items-center space-x-1.5">
-                          <span>✓ CLINICALLY VERIFIED & SIGNED</span>
-                        </div>
-                        <div className="text-xs text-slate-300 font-semibold">
-                          Certified Ophthalmologist Tele-Review
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center space-x-2">
-                      {(selectedCase.ai_overridden || (decisionMode === 'override' && confirmedGrade !== selectedCase.icdr_grade)) ? (
-                        <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-400/40 shadow-[0_0_10px_rgba(251,191,36,0.2)]">
-                          ⚡ Clinician Overridden: Grade {selectedCase.doctor_final_grade ?? confirmedGrade}
-                        </span>
-                      ) : (
-                        <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 shadow-[0_0_10px_rgba(52,211,153,0.2)]">
-                          ✓ AI Agreed: Grade {selectedCase.doctor_final_grade ?? selectedCase.icdr_grade}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                    <div>
-                      <span className="text-slate-400 text-[10px] block">Reviewing Clinician:</span>
-                      <span className="font-bold text-white">
-                        {selectedCase.reviewed_by_doctor_name || currentUser?.full_name || 'Dr. Amit Roy, MS'}
-                      </span>
-                      {currentUser?.license_id && (
-                        <span className="text-[10px] text-slate-400 block font-mono">
-                          License: {currentUser.license_id}
-                        </span>
-                      )}
-                    </div>
-                    <div>
-                      <span className="text-slate-400 text-[10px] block">Final Confirmed Grade:</span>
-                      <span className="font-bold text-white">
-                        Grade {selectedCase.doctor_final_grade ?? confirmedGrade}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 text-[10px] block">Signed At:</span>
-                      <span className="text-slate-300 font-mono text-[11px]">
-                        {selectedCase.reviewed_at ? new Date(selectedCase.reviewed_at).toLocaleString() : new Date().toLocaleString()}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Doctor Review & Suggestion Form */}
-              <form onSubmit={handleReviewSubmit} className="p-5 rounded-2xl bg-slate-900/80 border border-teal-500/30 space-y-5">
-                <div className="flex items-center justify-between border-b border-white/10 pb-3">
-                  <div className="flex items-center space-x-2">
-                    <Stethoscope className="w-5 h-5 text-teal-400" />
-                    <h3 className="text-sm font-bold text-white">Doctor's Clinical Evaluation & Sign-Off</h3>
-                  </div>
-                  {submitSuccess && (
-                    <span className="flex items-center space-x-1 text-emerald-400 text-xs font-semibold animate-fade-in">
-                      <Check className="w-4 h-4" />
-                      <span>Review Saved & Signed Off!</span>
-                    </span>
-                  )}
-                </div>
-
-                {/* Clinical Grading Decision (Agree with AI vs Override Grade) */}
-                <div className="p-4 rounded-xl bg-slate-950 border border-white/10 space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <span className="text-xs font-bold text-slate-300 block">
-                        Clinical Grading Decision
-                      </span>
-                      <span className="text-[11px] text-slate-400">
-                        AI Prediction: <span className="text-sky-300 font-bold font-mono">Grade {selectedCase.icdr_grade} — {selectedCase.stage_label}</span>
-                      </span>
-                    </div>
-
-                    {decisionMode === 'override' && (
-                      <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 self-start sm:self-auto">
-                        ⚡ Clinician Overridden: Grade {confirmedGrade}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Toggle Selector */}
-                  <div className="grid grid-cols-2 gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDecisionMode('agree');
-                        setConfirmedGrade(selectedCase.icdr_grade);
-                      }}
-                      className={`py-2 px-3 rounded-xl border text-xs font-bold transition-all flex items-center justify-center space-x-1.5 ${
-                        decisionMode === 'agree'
-                          ? 'bg-emerald-500/20 border-emerald-400 text-white shadow-[0_0_12px_rgba(52,211,153,0.3)]'
-                          : 'bg-slate-900 border-white/10 text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Agree with AI (Grade {selectedCase.icdr_grade})</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDecisionMode('override');
-                      }}
-                      className={`py-2 px-3 rounded-xl border text-xs font-bold transition-all flex items-center justify-center space-x-1.5 ${
-                        decisionMode === 'override'
-                          ? 'bg-amber-500/20 border-amber-400 text-white shadow-[0_0_12px_rgba(251,191,36,0.3)]'
-                          : 'bg-slate-900 border-white/10 text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Override Grade</span>
-                    </button>
-                  </div>
-
-                  {/* If Override, show Dropdown for Grade 0 to Grade 4 */}
-                  {decisionMode === 'override' && (
-                    <div className="pt-2 animate-fade-in">
-                      <label className="block text-[11px] font-medium text-amber-300 mb-1">
-                        Select Overridden Clinical Grade:
-                      </label>
-                      <select
-                        value={confirmedGrade}
-                        onChange={(e) => setConfirmedGrade(parseInt(e.target.value, 10))}
-                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-amber-500/40 text-white text-xs focus:outline-none focus:ring-1 focus:ring-amber-400 font-semibold"
-                      >
-                        <option value={0}>Grade 0 — Normal Eye (No DR)</option>
-                        <option value={1}>Grade 1 — Mild Non-Proliferative DR</option>
-                        <option value={2}>Grade 2 — Moderate Non-Proliferative DR</option>
-                        <option value={3}>Grade 3 — Severe Non-Proliferative DR</option>
-                        <option value={4}>Grade 4 — Proliferative DR (PDR)</option>
-                      </select>
-                    </div>
-                  )}
-                </div>
-
-                {/* Review Status Selector */}
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Final Referral Status
-                  </label>
-                  <select
-                    value={actionStatus}
-                    onChange={(e) => setActionStatus(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-white/10 text-white text-xs focus:outline-none focus:ring-1 focus:ring-teal-500"
-                  >
-                    <option value="REVIEWED">REVIEWED (Standard Clinical Sign-Off)</option>
-                    <option value="URGENT_FOLLOWUP">URGENT_FOLLOWUP (Immediate Specialist Referral)</option>
-                    <option value="PENDING_REVIEW">PENDING_REVIEW (Awaiting Retake or Further Data)</option>
-                  </select>
-                </div>
-
-                {/* 1-Click Quick Action Templates */}
-                <div className="space-y-1.5">
-                  <span className="text-[11px] text-slate-400 font-medium">1-Click Quick Action Templates:</span>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    
-                    {/* Template 1: Urgent Referral */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActionStatus('URGENT_FOLLOWUP');
-                        setDoctorSuggestion("High-risk retinal changes detected. Please visit an ophthalmologist within 72 hours for dilation and further treatment.");
-                      }}
-                      className="p-2.5 rounded-xl bg-rose-950/60 hover:bg-rose-900 border border-rose-500/30 text-rose-200 text-left transition-all active:scale-95 space-y-1"
-                    >
-                      <div className="text-xs font-bold flex items-center space-x-1 text-rose-300">
-                        <span>🚨 Urgent Referral (&lt;72h)</span>
-                      </div>
-                      <p className="text-[10px] text-rose-300/80 line-clamp-2">
-                        High-risk retinal changes detected. Visit ophthalmologist within 72h.
-                      </p>
-                    </button>
-
-                    {/* Template 2: Routine Follow-up */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActionStatus('REVIEWED');
-                        setDoctorSuggestion("No immediate threat detected. Maintain good blood sugar control and repeat retinal screening in 6 months.");
-                      }}
-                      className="p-2.5 rounded-xl bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-500/30 text-emerald-200 text-left transition-all active:scale-95 space-y-1"
-                    >
-                      <div className="text-xs font-bold flex items-center space-x-1 text-emerald-300">
-                        <span>✅ Routine Follow-up (6 Months)</span>
-                      </div>
-                      <p className="text-[10px] text-emerald-300/80 line-clamp-2">
-                        No immediate threat. Maintain sugar control & repeat in 6 months.
-                      </p>
-                    </button>
-
-                    {/* Template 3: Retake Scan Needed */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActionStatus('PENDING_REVIEW');
-                        setDoctorSuggestion("Image clarity is insufficient for final diagnosis. Please retake the fundus photo in better lighting.");
-                      }}
-                      className="p-2.5 rounded-xl bg-amber-950/60 hover:bg-amber-900 border border-amber-500/30 text-amber-200 text-left transition-all active:scale-95 space-y-1"
-                    >
-                      <div className="text-xs font-bold flex items-center space-x-1 text-amber-300">
-                        <span>📷 Retake Scan Needed</span>
-                      </div>
-                      <p className="text-[10px] text-amber-300/80 line-clamp-2">
-                        Image clarity insufficient. Retake fundus photo in better lighting.
-                      </p>
-                    </button>
-
-                  </div>
-                </div>
-
-                {/* Suggestion Textarea */}
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Doctor's Suggestion & Clinical Prescription <span className="text-rose-400">*</span>
-                  </label>
-                  <textarea
-                    rows={4}
-                    value={doctorSuggestion}
-                    onChange={(e) => setDoctorSuggestion(e.target.value)}
-                    placeholder="Enter clinical advice, medication guidance, or specialist referral instructions..."
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-white/10 text-white text-xs placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-teal-500 leading-relaxed resize-none"
-                    required
-                  />
-                </div>
-
-                {/* Clinic / Doctor Contact Info */}
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Clinic / Doctor Helpline Contact (Displayed to patient)
-                  </label>
-                  <input
-                    type="text"
-                    value={clinicContact}
-                    onChange={(e) => setClinicContact(e.target.value)}
-                    placeholder="+91 9988776655 (District Eye Hospital Helpline)"
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-white/10 text-white text-xs placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
-                  />
-                </div>
-
-                <div className="pt-2 flex items-center justify-end">
+          {/* Balanced Equal-Height 2-Column Clinical Workspace */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+            {/* LEFT COLUMN (4 Cols): Equal-Height Patient Queue Card */}
+            <div className="lg:col-span-4 min-w-0 h-full flex flex-col bg-[#0b1324] border border-white/10 rounded-2xl p-5 shadow-xl">
+              {/* Filter & Search Header */}
+              <div className="shrink-0 space-y-3 pb-3 border-b border-white/10">
+                <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-950 rounded-xl border border-white/10 text-xs font-medium">
                   <button
-                    type="submit"
-                    disabled={submittingReview}
-                    className="flex items-center space-x-2 px-6 py-2.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-xs shadow-lg shadow-teal-500/20 transition-all disabled:opacity-50 active:scale-95"
+                    type="button"
+                    onClick={() => setStatusFilter('PENDING_REVIEW')}
+                    className={`py-1.5 px-2 rounded-lg transition-all text-center ${
+                      statusFilter === 'PENDING_REVIEW'
+                        ? 'bg-amber-400 text-slate-950 font-semibold shadow-sm'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
                   >
-                    <Send className="w-4 h-4" />
-                    <span>{submittingReview ? 'Submitting Sign-Off...' : 'Submit Review & Digital Sign-Off'}</span>
+                    Pending ({stats.pending_reviews})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('HIGH_RISK')}
+                    className={`py-1.5 px-2 rounded-lg transition-all text-center ${
+                      statusFilter === 'HIGH_RISK'
+                        ? 'bg-rose-500 text-white font-semibold shadow-sm'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    High Risk ({stats.high_risk_cases})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('REVIEWED')}
+                    className={`py-1.5 px-2 rounded-lg transition-all text-center ${
+                      statusFilter === 'REVIEWED'
+                        ? 'bg-teal-400 text-slate-950 font-semibold shadow-sm'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Reviewed ({stats.completed_reviews})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('ALL')}
+                    className={`py-1.5 px-2 rounded-lg transition-all text-center ${
+                      statusFilter === 'ALL'
+                        ? 'bg-sky-400 text-slate-950 font-semibold shadow-sm'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    All Cases
                   </button>
                 </div>
-              </form>
 
+                {/* Search & Severity Filter */}
+                <div className="space-y-2">
+                  <div className="relative">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
+                    <input
+                      type="text"
+                      placeholder="Search patient, phone, or ID..."
+                      value={searchTerm}
+                      onChange={(e) => setSearchTerm(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') loadQueue();
+                      }}
+                      className="w-full pl-8 pr-7 py-1.5 rounded-xl bg-slate-950 border border-white/10 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-teal-400"
+                    />
+                    {searchTerm && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchTerm('')}
+                        aria-label="Clear search"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs font-semibold"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between text-xs text-slate-400 px-0.5">
+                    <span>Filter by Stage</span>
+                    <select
+                      value={gradeFilter}
+                      onChange={(e) => setGradeFilter(e.target.value)}
+                      className="bg-slate-950 text-xs text-white border border-white/10 rounded-lg px-2.5 py-1 focus:outline-none focus:border-teal-400"
+                    >
+                      <option value="ALL">All Stages (0–4)</option>
+                      <option value="0">Stage 0 — Normal</option>
+                      <option value="1">Stage 1 — Early</option>
+                      <option value="2">Stage 2 — Moderate</option>
+                      <option value="3">Stage 3 — Severe</option>
+                      <option value="4">Stage 4 — Proliferative</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Scrollable Queue List Area */}
+              <div className="flex-1 min-h-0 overflow-y-auto py-3 pr-1 space-y-2">
+                {loading ? (
+                  <div className="h-full min-h-[220px] flex flex-col items-center justify-center text-center text-slate-400 text-xs space-y-2">
+                    <RefreshCw className="w-5 h-5 animate-spin text-teal-400" />
+                    <p>Loading clinical cases...</p>
+                  </div>
+                ) : queue.length === 0 ? (
+                  <div className="h-full min-h-[220px] flex flex-col items-center justify-center text-center py-8 px-4 text-slate-400 text-xs space-y-1.5 rounded-xl bg-slate-950/50 border border-white/5">
+                    <CheckCircle2 className="w-7 h-7 text-teal-400 mx-auto opacity-60" />
+                    <p className="font-medium text-slate-200">
+                      {statusFilter === 'PENDING_REVIEW' && !searchTerm && gradeFilter === 'ALL'
+                        ? 'No pending patient reviews right now'
+                        : 'No cases match this filter.'}
+                    </p>
+                    <p className="text-[11px] text-slate-400 leading-relaxed max-w-xs">
+                      {statusFilter === 'PENDING_REVIEW' && !searchTerm && gradeFilter === 'ALL'
+                        ? 'New screenings submitted via Patient Intake or Machine Capture appear here.'
+                        : 'Switch filter tabs above or clear your search.'}
+                    </p>
+                  </div>
+                ) : (
+                  queue.map((item) => {
+                    const isSelected = selectedCase?.record_id === item.record_id;
+                    const isPending = item.review_status === 'PENDING_REVIEW';
+                    const isCompleted = item.review_status === 'REVIEWED' || item.review_status === 'URGENT_FOLLOWUP';
+
+                    return (
+                      <div
+                        key={item.record_id}
+                        onClick={() => setSelectedCase(item)}
+                        className={`p-3 rounded-xl border transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-slate-900 border-teal-400/75 shadow-md'
+                            : 'bg-slate-950/60 border-white/10 hover:border-white/25 hover:bg-slate-900/60'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-white text-xs sm:text-sm truncate">
+                              {item.patient_name}
+                            </div>
+                            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
+                              {item.age ? `${item.age} yrs, ${item.gender} • ` : ''}
+                              {item.eye_side}
+                            </div>
+                          </div>
+
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 whitespace-nowrap border ${
+                              item.icdr_grade === 0
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                : item.icdr_grade <= 2
+                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                            }`}
+                          >
+                            Stage {item.icdr_grade}
+                          </span>
+                        </div>
+
+                        <div className="mt-2 pt-2 border-t border-white/5 flex items-center justify-between gap-2 text-[11px]">
+                          {isPending ? (
+                            <span className="flex items-center space-x-1 text-amber-300 font-medium">
+                              <Clock className="w-3 h-3 shrink-0" />
+                              <span>Pending Review</span>
+                            </span>
+                          ) : isCompleted ? (
+                            <span className="flex items-center space-x-1 text-teal-300 font-medium">
+                              <CheckCircle2 className="w-3 h-3 shrink-0" />
+                              <span>
+                                {item.review_status === 'URGENT_FOLLOWUP'
+                                  ? 'Urgent Referral'
+                                  : 'Reviewed'}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">Scan Complete</span>
+                          )}
+
+                          <span className="text-slate-400 font-mono text-[10.5px] truncate">
+                            {item.patient.phone
+                              ? item.patient.phone
+                              : item.created_at
+                              ? new Date(item.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Subtle Balanced Queue Footer */}
+              <div className="pt-3 border-t border-white/10 shrink-0 flex items-center justify-between text-[11px] text-slate-400">
+                <span>
+                  {(() => {
+                    const filterTotal =
+                      statusFilter === 'PENDING_REVIEW'
+                        ? stats.pending_reviews
+                        : statusFilter === 'HIGH_RISK'
+                        ? stats.high_risk_cases
+                        : statusFilter === 'REVIEWED'
+                        ? stats.completed_reviews
+                        : stats.total_screenings;
+                    return `Showing ${queue.length} of ${filterTotal} ${filterTotal === 1 ? 'case' : 'cases'}`;
+                  })()}
+                </span>
+                <span className="text-slate-500 font-medium">
+                  {statusFilter === 'PENDING_REVIEW'
+                    ? 'Pending Queue'
+                    : statusFilter === 'HIGH_RISK'
+                    ? 'High-Risk Queue'
+                    : statusFilter === 'REVIEWED'
+                    ? 'Completed Log'
+                    : 'All Screenings'}
+                </span>
+              </div>
             </div>
-          )}
-        </div>
+
+            {/* RIGHT COLUMN (8 Cols): Equal-Height Case Inspection & Sign-Off Card */}
+            <div className="lg:col-span-8 min-w-0 h-full flex flex-col bg-[#0b1324] border border-white/10 rounded-2xl p-5 shadow-xl">
+              {!selectedCase ? (
+                <div className="flex-1 min-h-[320px] flex flex-col items-center justify-center text-center p-6 text-slate-400 space-y-2.5">
+                  <Stethoscope className="w-10 h-10 text-slate-600" />
+                  <h3 className="text-base font-semibold text-white">
+                    {statusFilter === 'PENDING_REVIEW' && stats.pending_reviews === 0
+                      ? 'No Pending Patient Reviews Right Now'
+                      : 'No Case Selected'}
+                  </h3>
+                  <p className="text-xs max-w-md text-slate-400 leading-relaxed">
+                    {statusFilter === 'PENDING_REVIEW' && stats.pending_reviews === 0
+                      ? 'Real patient screenings submitted from Patient Intake and Eye Scan (or Machine Capture) will appear in the left queue for evaluation and sign-off.'
+                      : 'Select a patient screening from the left queue to inspect retinal imaging, AI metrics, and record your clinical sign-off.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="flex-1 flex flex-col justify-between gap-4">
+                  {/* Compact Patient Banner & Contact Bar */}
+                  <div className="p-3.5 rounded-xl bg-slate-950/75 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center flex-wrap gap-2">
+                        <h2 className="text-base font-semibold text-white tracking-tight">
+                          {selectedCase.patient_name}
+                        </h2>
+                        {selectedCase.age && (
+                          <span className="text-xs text-slate-400">
+                            ({selectedCase.age} yrs, {selectedCase.gender})
+                          </span>
+                        )}
+                        <span className="px-2.5 py-0.5 rounded-full bg-slate-900 border border-teal-500/25 text-xs font-medium text-teal-300">
+                          {selectedCase.eye_side}
+                        </span>
+                        {selectedCase.created_at && (
+                          <span className="text-[11px] text-slate-400">
+                            • {new Date(selectedCase.created_at).toLocaleString()}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-400 mt-1 leading-snug">
+                        History: <span className="text-slate-200">{selectedCase.patient.diabetes_history || 'Not specified'}</span>
+                        {selectedCase.patient.symptoms && (
+                          <> • Symptoms: <span className="text-slate-200">{selectedCase.patient.symptoms}</span></>
+                        )}
+                      </p>
+                    </div>
+
+                    {/* Direct Patient Contact Actions (Call, WhatsApp, Email) */}
+                    <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                      {selectedCase.patient.phone ? (
+                        <>
+                          <a
+                            href={`tel:${selectedCase.patient.phone.replace(/[^0-9+]/g, '')}`}
+                            className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/35 text-teal-300 text-xs font-semibold transition-colors"
+                            title={`Call ${selectedCase.patient.phone}`}
+                          >
+                            <Phone className="w-3.5 h-3.5" />
+                            <span>Call</span>
+                          </a>
+                          <a
+                            href={`https://wa.me/${selectedCase.patient.phone.replace(/[^0-9]/g, '')}?text=Hello%20${encodeURIComponent(selectedCase.patient_name)},%20regarding%20your%20NETRA%20X%20retinal%20screening%20report.`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-semibold transition-colors"
+                            title="Send WhatsApp message"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            <span>WhatsApp</span>
+                          </a>
+                        </>
+                      ) : (
+                        <span className="text-[11px] text-slate-500 px-2">No phone on file</span>
+                      )}
+
+                      {selectedCase.patient.email && (
+                        <a
+                          href={`mailto:${selectedCase.patient.email}?subject=Retinal%20Screening%20Evaluation%20-%20NETRA%20X&body=Dear%20${encodeURIComponent(selectedCase.patient_name)},%0A%0ARegarding%20your%20screening%20for%20${encodeURIComponent(selectedCase.eye_side)}:`}
+                          className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 text-xs font-semibold transition-colors"
+                          title={`Email ${selectedCase.patient.email}`}
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          <span>Email</span>
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Compact Retinal Viewer + AI Diagnostic Summary */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
+                    <div className="space-y-2 min-w-0 flex flex-col">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-300">
+                        <div className="flex items-center space-x-2">
+                          <span>Clinical Inspection</span>
+                          <span className="font-mono text-[11px] text-teal-300 bg-teal-500/10 px-2 py-0.5 rounded-md border border-teal-500/25">
+                            {Math.round(zoom * 100)}%
+                          </span>
+                        </div>
+
+                        <div className="flex items-center space-x-1.5">
+                          <div className="flex items-center space-x-0.5 bg-slate-950 p-0.5 rounded-lg border border-white/10 text-slate-300">
+                            <button
+                              type="button"
+                              onClick={handleZoomIn}
+                              disabled={zoom >= 3}
+                              className="p-1 rounded hover:bg-slate-800 hover:text-white disabled:opacity-40 transition"
+                              title="Zoom In (up to 3x)"
+                            >
+                              <ZoomIn className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleZoomOut}
+                              disabled={zoom <= 1}
+                              className="p-1 rounded hover:bg-slate-800 hover:text-white disabled:opacity-40 transition"
+                              title="Zoom Out"
+                            >
+                              <ZoomOut className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleResetZoom}
+                              disabled={zoom === 1 && pan.x === 0 && pan.y === 0}
+                              className="p-1 rounded hover:bg-slate-800 hover:text-white disabled:opacity-40 transition"
+                              title="Reset Zoom & Pan"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <div className="flex items-center space-x-0.5 bg-slate-950 p-0.5 rounded-lg border border-white/10">
+                            <button
+                              type="button"
+                              onClick={() => setViewLayer('normal')}
+                              className={`px-2.5 py-1 rounded text-xs transition ${
+                                viewLayer === 'normal'
+                                  ? 'bg-sky-500 text-slate-950 font-semibold'
+                                  : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              Normal
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setViewLayer('heatmap')}
+                              className={`px-2.5 py-1 rounded text-xs transition ${
+                                viewLayer === 'heatmap'
+                                  ? 'bg-rose-500 text-white font-semibold'
+                                  : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              Grad-CAM
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Compact Bounded Retinal Viewport */}
+                      <div
+                        onMouseDown={handleMouseDown}
+                        onMouseMove={handleMouseMove}
+                        onMouseUp={handleMouseUp}
+                        onMouseLeave={handleMouseLeave}
+                        className={`relative aspect-[4/3] max-h-[280px] w-full rounded-xl overflow-hidden bg-slate-950 border border-white/10 flex items-center justify-center select-none ${
+                          zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
+                        }`}
+                      >
+                        {viewLayer === 'normal' && selectedCase.raw_image_url ? (
+                          <img
+                            src={resolveAssetUrl(selectedCase.raw_image_url)}
+                            alt="Retinal Fundus"
+                            draggable={false}
+                            style={{
+                              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                              transition: isDragging ? 'none' : 'transform 0.15s ease-out',
+                            }}
+                            className="w-full h-full object-contain pointer-events-none"
+                          />
+                        ) : selectedCase.heatmap_image_url ? (
+                          <img
+                            src={resolveAssetUrl(selectedCase.heatmap_image_url)}
+                            alt="Grad-CAM Saliency"
+                            draggable={false}
+                            style={{
+                              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                              transition: isDragging ? 'none' : 'transform 0.15s ease-out',
+                            }}
+                            className="w-full h-full object-contain pointer-events-none"
+                          />
+                        ) : (
+                          <div className="text-slate-500 text-xs">No image asset available</div>
+                        )}
+
+                        {zoom > 1 && (
+                          <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-slate-950/85 backdrop-blur-md text-[11px] text-slate-200 border border-white/10 pointer-events-none">
+                            Drag to pan
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Compact AI Diagnostic Summary */}
+                    <div className="space-y-2.5 flex flex-col justify-between min-w-0">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 block">
+                        AI Diagnostic Summary
+                      </span>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
+                          <span className="text-slate-400 text-[11px] block">Model Grade</span>
+                          <span className="font-semibold text-white text-xs sm:text-sm block leading-snug">
+                            Stage {selectedCase.icdr_grade} — {selectedCase.stage_label}
+                          </span>
+                        </div>
+                        <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
+                          <span className="text-slate-400 text-[11px] block">Confidence</span>
+                          <span className="font-bold text-teal-300 text-sm sm:text-base font-mono tabular-nums block">
+                            {(selectedCase.model_confidence * 100).toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
+                          <span className="text-slate-400 text-[11px] block">Referral Urgency</span>
+                          <span className="font-semibold text-amber-300 text-xs sm:text-sm block leading-snug">
+                            {formatUrgencyLabel(selectedCase.referral_urgency)}
+                          </span>
+                        </div>
+                        <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
+                          <span className="text-slate-400 text-[11px] block">Uncertainty Score</span>
+                          <span className="font-semibold text-sky-300 text-xs sm:text-sm font-mono tabular-nums block">
+                            {selectedCase.entropy.toFixed(3)} ({selectedCase.entropy > 0.5 ? 'Elevated' : 'Low'})
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-xs">
+                        <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/75 border border-white/10">
+                          <span className="text-slate-400">Hard Exudates</span>
+                          <span className="font-mono text-white font-semibold">{selectedCase.hard_exudates}</span>
+                        </div>
+                        <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/75 border border-white/10">
+                          <span className="text-slate-400">Soft Exudates</span>
+                          <span className="font-mono text-white font-semibold">{selectedCase.soft_exudates}</span>
+                        </div>
+                      </div>
+
+                      <div className="px-3 py-2 rounded-xl bg-slate-950/80 border border-white/10 text-xs text-slate-400 flex items-center justify-between gap-2">
+                        <span>Screening ID</span>
+                        <span className="font-mono text-slate-200 truncate">{selectedCase.record_id.slice(0, 14)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Signed Summary Banner vs Evaluation & Sign-Off Form (Never stacked redundantly) */}
+                  {isCaseSignedOff(selectedCase) && !isEditingReview ? (
+                    <div className="p-4 rounded-xl bg-gradient-to-r from-emerald-950/50 via-teal-950/40 to-slate-900 border border-emerald-500/45 text-white shadow-md space-y-3.5 animate-fade-in">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/20 pb-2.5">
+                        <div className="flex items-center space-x-2">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                          <span className="text-xs font-semibold text-emerald-300 uppercase tracking-wider">
+                            Clinically Verified & Signed
+                          </span>
+                          {selectedCase.ai_overridden || (decisionMode === 'override' && confirmedGrade !== selectedCase.icdr_grade) ? (
+                            <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/40">
+                              <Sparkles className="w-3 h-3 shrink-0" />
+                              <span>Overridden: Stage {selectedCase.doctor_final_grade ?? confirmedGrade}</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40">
+                              <Check className="w-3 h-3 shrink-0" />
+                              <span>AI Confirmed: Stage {selectedCase.doctor_final_grade ?? selectedCase.icdr_grade}</span>
+                            </span>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDoctorSuggestion(selectedCase.doctor_suggestion || '');
+                            setClinicContact(selectedCase.doctor_contact_info || '');
+                            setIsEditingReview(true);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-emerald-400/35 text-xs font-semibold text-emerald-200 hover:text-white transition"
+                        >
+                          Edit Review
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                        <div>
+                          <span className="text-slate-400 text-[11px] block">Reviewing Specialist</span>
+                          <span className="font-semibold text-white">
+                            {selectedCase.reviewed_by_doctor_name || currentUser?.full_name || 'Ophthalmologist'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 text-[11px] block">Referral Outcome</span>
+                          <span className="font-semibold text-white">
+                            {selectedCase.review_status === 'URGENT_FOLLOWUP'
+                              ? 'Urgent Specialist Referral (<72h)'
+                              : 'Routine Review Completed'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 text-[11px] block">Signed At</span>
+                          <span className="text-slate-200 font-mono text-[11px]">
+                            {selectedCase.reviewed_at ? new Date(selectedCase.reviewed_at).toLocaleString() : new Date().toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+
+                      {(selectedCase.doctor_suggestion || doctorSuggestion) && (
+                        <div className="p-3 rounded-xl bg-slate-950/60 border border-white/10 text-xs space-y-1">
+                          <span className="text-slate-400 text-[11px] block">Doctor's Advice & Clinical Notes</span>
+                          <p className="text-slate-100 leading-relaxed whitespace-pre-line">
+                            {selectedCase.doctor_suggestion || doctorSuggestion}
+                          </p>
+                        </div>
+                      )}
+
+                      {selectedCase.doctor_contact_info && (
+                        <div className="text-xs text-slate-300">
+                          <span className="text-slate-400">Clinic Helpline: </span>
+                          <span className="font-medium text-white">{selectedCase.doctor_contact_info}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    /* Compact Doctor Evaluation & Clinical Sign-Off Form */
+                    <form onSubmit={handleReviewSubmit} className="p-4 rounded-xl bg-slate-950/65 border border-teal-500/25 space-y-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                        <div className="flex items-center space-x-2">
+                          <Stethoscope className="w-4 h-4 text-teal-400 shrink-0" />
+                          <h3 className="text-sm font-semibold text-white">
+                            Doctor's Clinical Evaluation & Sign-Off
+                          </h3>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {submitSuccess && (
+                            <span className="flex items-center space-x-1.5 text-emerald-300 text-xs font-semibold animate-fade-in">
+                              <CheckCircle2 className="w-4 h-4 shrink-0" />
+                              <span>Review Saved & Signed Off</span>
+                            </span>
+                          )}
+                          {isEditingReview && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsEditingReview(false);
+                                setReviewFormError(null);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-white/10 text-xs text-slate-300 hover:text-white transition"
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {reviewFormError && (
+                        <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-200 text-xs flex items-center space-x-2">
+                          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                          <span>{reviewFormError}</span>
+                        </div>
+                      )}
+
+                      {/* Clinical Grading Decision */}
+                      <div className="p-3 rounded-xl bg-slate-900/80 border border-white/10 space-y-2.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                          <span className="text-xs font-medium text-slate-300">
+                            Clinical Grading — AI Suggestion:{' '}
+                            <span className="text-sky-300 font-semibold">
+                              Stage {selectedCase.icdr_grade} ({selectedCase.stage_label})
+                            </span>
+                          </span>
+                          {decisionMode === 'override' && (
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-500/35 self-start sm:self-auto">
+                              Override: Stage {confirmedGrade}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDecisionMode('agree');
+                              setConfirmedGrade(selectedCase.icdr_grade);
+                            }}
+                            className={`py-2 px-3 rounded-xl border text-xs font-semibold transition-all flex items-center justify-center space-x-1.5 ${
+                              decisionMode === 'agree'
+                                ? 'bg-emerald-500/20 border-emerald-400 text-white shadow-sm'
+                                : 'bg-slate-950 border-white/10 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            <span>Agree with AI (Stage {selectedCase.icdr_grade})</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setDecisionMode('override')}
+                            className={`py-2 px-3 rounded-xl border text-xs font-semibold transition-all flex items-center justify-center space-x-1.5 ${
+                              decisionMode === 'override'
+                                ? 'bg-amber-500/20 border-amber-400 text-white shadow-sm'
+                                : 'bg-slate-950 border-white/10 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <span>Override Stage</span>
+                          </button>
+                        </div>
+
+                        {decisionMode === 'override' && (
+                          <div className="pt-1 animate-fade-in">
+                            <label className="block text-xs font-medium text-amber-300 mb-1">
+                              Select Final Clinical Stage
+                            </label>
+                            <select
+                              value={confirmedGrade}
+                              onChange={(e) => setConfirmedGrade(parseInt(e.target.value, 10))}
+                              className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-amber-500/40 text-white text-xs focus:outline-none focus:border-amber-400 font-medium"
+                            >
+                              <option value={0}>Stage 0 — Healthy Retina (No DR)</option>
+                              <option value={1}>Stage 1 — Mild Non-Proliferative DR</option>
+                              <option value={2}>Stage 2 — Moderate Non-Proliferative DR</option>
+                              <option value={3}>Stage 3 — Severe Non-Proliferative DR</option>
+                              <option value={4}>Stage 4 — Proliferative DR (Urgent)</option>
+                            </select>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Referral Status + Configurable Clinic Helpline */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor="final-referral-status" className="block text-xs font-medium text-slate-300 mb-1">
+                            Final Referral Status
+                          </label>
+                          <select
+                            id="final-referral-status"
+                            value={actionStatus}
+                            onChange={(e) => setActionStatus(e.target.value)}
+                            className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/15 text-white text-xs font-medium focus:outline-none focus:border-teal-400"
+                          >
+                            <option value="REVIEWED">Routine Review Completed (Standard Sign-Off)</option>
+                            <option value="URGENT_FOLLOWUP">Urgent Specialist Referral (&lt;72h)</option>
+                            <option value="PENDING_REVIEW">Follow-Up / Retake Scan Needed</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label htmlFor="doctor-helpline" className="block text-xs font-medium text-slate-300 mb-1">
+                            Clinic Helpline Contact
+                          </label>
+                          <input
+                            id="doctor-helpline"
+                            type="text"
+                            value={clinicContact}
+                            onChange={(e) => setClinicContact(e.target.value)}
+                            placeholder="e.g. Clinic desk phone or helpline (optional)"
+                            className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/15 text-white text-xs placeholder-slate-500 focus:outline-none focus:border-teal-400"
+                          />
+                        </div>
+                      </div>
+
+                      {/* 3 Aligned Quick Action Templates */}
+                      <div className="space-y-1.5">
+                        <span className="text-xs text-slate-300 font-medium block">Quick Action Templates</span>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionStatus('URGENT_FOLLOWUP');
+                              setDoctorSuggestion("High-risk retinal changes detected. Please visit an ophthalmologist within 72 hours for dilation and further treatment.");
+                              setReviewFormError(null);
+                            }}
+                            className={`p-2.5 rounded-xl border text-left transition-all flex flex-col justify-between space-y-1 ${
+                              actionStatus === 'URGENT_FOLLOWUP'
+                                ? 'bg-rose-950/65 border-rose-400/60 text-rose-100'
+                                : 'bg-rose-950/35 hover:bg-rose-950/60 border-rose-500/30 text-rose-200'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold flex items-center space-x-1.5 text-rose-300">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              <span>Urgent Referral</span>
+                            </div>
+                            <p className="text-[11px] text-rose-200/80 leading-snug">
+                              Visit specialist within 72 hours.
+                            </p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionStatus('REVIEWED');
+                              setDoctorSuggestion("No immediate vision threat detected. Maintain steady blood sugar control and schedule a repeat retinal screening in 6 months.");
+                              setReviewFormError(null);
+                            }}
+                            className={`p-2.5 rounded-xl border text-left transition-all flex flex-col justify-between space-y-1 ${
+                              actionStatus === 'REVIEWED'
+                                ? 'bg-emerald-950/65 border-emerald-400/60 text-emerald-100'
+                                : 'bg-emerald-950/35 hover:bg-emerald-950/60 border-emerald-500/30 text-emerald-200'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold flex items-center space-x-1.5 text-emerald-300">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Routine Follow-up</span>
+                            </div>
+                            <p className="text-[11px] text-emerald-200/80 leading-snug">
+                              Repeat retinal check in 6 months.
+                            </p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionStatus('PENDING_REVIEW');
+                              setDoctorSuggestion("Image clarity is insufficient for final evaluation. Please recapture the retinal photograph in better lighting.");
+                              setReviewFormError(null);
+                            }}
+                            className={`p-2.5 rounded-xl border text-left transition-all flex flex-col justify-between space-y-1 ${
+                              actionStatus === 'PENDING_REVIEW'
+                                ? 'bg-amber-950/65 border-amber-400/60 text-amber-100'
+                                : 'bg-amber-950/35 hover:bg-amber-950/60 border-amber-500/30 text-amber-200'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold flex items-center space-x-1.5 text-amber-300">
+                              <Camera className="w-3.5 h-3.5 shrink-0" />
+                              <span>Retake Scan Needed</span>
+                            </div>
+                            <p className="text-[11px] text-amber-200/80 leading-snug">
+                              Request a clearer retinal photo.
+                            </p>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Doctor Notes */}
+                      <div>
+                        <label htmlFor="doctor-suggestion-text" className="block text-xs font-medium text-slate-300 mb-1">
+                          Doctor's Advice & Clinical Notes <span className="text-rose-400">*</span>
+                        </label>
+                        <textarea
+                          id="doctor-suggestion-text"
+                          rows={3}
+                          value={doctorSuggestion}
+                          onChange={(e) => setDoctorSuggestion(e.target.value)}
+                          placeholder="Enter clinical advice, medication guidance, or choose a quick template above..."
+                          className="w-full px-3.5 py-2 rounded-xl bg-slate-900 border border-white/15 text-white text-xs placeholder-slate-500 focus:outline-none focus:border-teal-400 leading-relaxed resize-none"
+                          required
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-end">
+                        <button
+                          type="submit"
+                          disabled={submittingReview}
+                          className="flex items-center space-x-2 px-5 py-2 rounded-xl bg-teal-400 hover:bg-teal-300 text-slate-950 font-semibold text-xs sm:text-sm shadow-md shadow-teal-500/20 transition-all disabled:opacity-50 active:scale-[0.99]"
+                        >
+                          <Send className="w-4 h-4 shrink-0" />
+                          <span>{submittingReview ? 'Submitting Sign-Off...' : 'Submit Review & Digital Sign-Off'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
+            </div>
 
       </div>
       </div>
@@ -1297,72 +1478,82 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
           VIEW 2: DIRECT MACHINE & LIVE CAMERA CAPTURE STUDIO
           ===================================================================== */}
       {portalTab === 'machine-capture' && (
-        <div className="space-y-6 animate-fade-in">
-          {/* Top Subheader */}
-          <div className="p-5 rounded-2xl bg-[#0F172A] border border-sky-500/20 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center space-x-3.5">
-              <div className="w-11 h-11 rounded-2xl bg-sky-500/20 text-sky-400 flex items-center justify-center border border-sky-400/30 shadow-[0_0_15px_rgba(56,189,248,0.25)]">
-                <Camera className="w-6 h-6" />
+        <div className="space-y-4 animate-fade-in">
+          {/* Compact Studio Subheader */}
+          <div className="p-4 sm:p-5 rounded-2xl bg-[#0b1324] border border-white/10 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center space-x-3.5 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-sky-500/15 text-sky-400 flex items-center justify-center border border-sky-400/30 shrink-0">
+                <Camera className="w-5 h-5" />
               </div>
-              <div>
-                <h2 className="text-lg font-bold text-white font-heading">
+              <div className="min-w-0">
+                <h2 className="text-base sm:text-lg font-semibold text-white tracking-tight">
                   Direct Machine & Live Retinal Capture Studio
                 </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Connect USB Fundus Cameras, capture live retinal frames, or receive network camera pushes for instant AI grading.
+                <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                  Connect USB fundus cameras, capture live retinal frames, or receive network camera pushes for instant AI grading.
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center space-x-2.5">
+            <div className="flex items-center shrink-0">
               <button
                 type="button"
                 onClick={() => setIsAddDeviceModalOpen(true)}
-                className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center space-x-1.5 shadow-md shadow-sky-500/20 transition-all active:scale-95"
+                className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs flex items-center space-x-1.5 shadow-md shadow-sky-500/20 transition-all active:scale-95"
               >
-                <Plus className="w-4 h-4" />
+                <Plus className="w-4 h-4 shrink-0" />
                 <span>Register Machine</span>
               </button>
             </div>
           </div>
 
-          {/* 2-Column Studio Grid */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            
-            {/* LEFT COLUMN (4 Cols): Connected Machines Manager */}
-            <div className="lg:col-span-4 bg-[#0F172A] border border-white/10 rounded-2xl p-5 shadow-xl space-y-4">
-              <div className="flex items-center justify-between border-b border-white/5 pb-3">
+          {/* Equal-Height 2-Column Studio Grid */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+            {/* LEFT COLUMN (4 Cols): Equal-Height Registered Machines Card */}
+            <div className="lg:col-span-4 min-w-0 h-full flex flex-col gap-4 bg-[#0b1324] border border-white/10 rounded-2xl p-5 shadow-xl">
+              <div className="shrink-0 flex items-center justify-between border-b border-white/10 pb-3">
                 <div className="flex items-center space-x-2">
-                  <Laptop className="w-4 h-4 text-sky-400" />
-                  <h3 className="text-sm font-bold text-white font-heading">
+                  <Laptop className="w-4 h-4 text-sky-400 shrink-0" />
+                  <h3 className="text-sm font-semibold text-white">
                     Registered Machines ({devices.length})
                   </h3>
                 </div>
                 <button
                   type="button"
                   onClick={loadDevices}
-                  className="p-1 rounded-lg text-slate-400 hover:text-white transition-colors"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5 transition-colors"
                   title="Refresh device list"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${devicesLoading ? 'animate-spin' : ''}`} />
                 </button>
               </div>
 
-              {/* Device List */}
-              <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
+              {/* Device List / Vertically Centered Empty State */}
+              <div
+                className={
+                  devices.length === 0 || (devicesLoading && devices.length === 0)
+                    ? 'flex-1 flex flex-col justify-center'
+                    : 'flex-1 min-h-0 overflow-y-auto pr-1 space-y-2.5'
+                }
+              >
                 {devicesLoading && devices.length === 0 ? (
-                  <div className="text-center py-8 text-xs text-slate-400">Loading registered machines...</div>
+                  <div className="text-center py-8 text-xs text-slate-400 space-y-2">
+                    <RefreshCw className="w-5 h-5 animate-spin mx-auto text-sky-400" />
+                    <p>Loading registered machines...</p>
+                  </div>
                 ) : devices.length === 0 ? (
-                  <div className="text-center py-8 space-y-3 p-4 rounded-xl bg-slate-900/60 border border-dashed border-white/10">
+                  <div className="text-center py-8 px-4 space-y-3 rounded-xl bg-slate-950/60 border border-dashed border-white/10">
                     <Camera className="w-8 h-8 text-slate-500 mx-auto" />
-                    <div className="text-xs text-slate-300 font-medium">No Machines Registered</div>
-                    <p className="text-[11px] text-slate-500 leading-relaxed">
-                      Register your clinic fundus camera or USB adapter to enable direct hardware capture.
-                    </p>
+                    <div className="space-y-1">
+                      <div className="text-xs text-slate-200 font-semibold">No Machines Registered</div>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        Register your clinic fundus camera or USB adapter to enable direct hardware capture.
+                      </p>
+                    </div>
                     <button
                       type="button"
                       onClick={() => setIsAddDeviceModalOpen(true)}
-                      className="px-3.5 py-1.5 rounded-lg bg-sky-500/20 text-sky-300 border border-sky-500/30 text-xs font-semibold hover:bg-sky-500/30 transition-colors"
+                      className="px-3.5 py-1.5 rounded-lg bg-sky-500/15 text-sky-300 border border-sky-500/30 text-xs font-semibold hover:bg-sky-500/25 transition-colors"
                     >
                       + Add Machine
                     </button>
@@ -1375,40 +1566,40 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                         key={device.id}
                         className={`p-3.5 rounded-xl border transition-all ${
                           isSelected
-                            ? 'bg-sky-950/40 border-sky-400/60 shadow-[0_0_15px_rgba(56,189,248,0.15)]'
-                            : 'bg-slate-900/60 border-white/5 hover:border-white/20'
+                            ? 'bg-sky-950/35 border-sky-400/60 shadow-[0_0_15px_rgba(56,189,248,0.12)]'
+                            : 'bg-slate-950/60 border-white/10 hover:border-white/25'
                         }`}
                       >
-                        <div className="flex items-start justify-between">
-                          <div>
-                            <div className="flex items-center space-x-2">
-                              <h4 className="text-xs font-bold text-white">{device.device_name}</h4>
-                              <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+                              <h4 className="text-xs font-semibold text-white truncate">{device.device_name}</h4>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                                 {device.status}
                               </span>
                             </div>
-                            <p className="text-[11px] text-slate-400 mt-0.5">{device.device_model}</p>
+                            <p className="text-[11px] text-slate-400 mt-0.5 truncate">{device.device_model}</p>
                           </div>
 
                           <button
                             type="button"
                             onClick={() => handleDeleteDevice(device.id)}
-                            className="p-1 rounded text-slate-500 hover:text-rose-400 transition-colors"
+                            className="p-1 rounded text-slate-500 hover:text-rose-400 transition-colors shrink-0"
                             title="Delete Device"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
 
-                        <div className="mt-2.5 pt-2 border-t border-white/5 flex items-center justify-between text-[10px]">
-                          <span className="text-slate-400 font-mono">
-                            {device.connection_type === 'USB_LIVE_CAMERA' ? '🔌 USB Direct Feed' : '🌐 Network API Push'}
+                        <div className="mt-2.5 pt-2 border-t border-white/5 flex items-center justify-between text-[11px]">
+                          <span className="text-slate-400 font-medium">
+                            {device.connection_type === 'USB_LIVE_CAMERA' ? 'USB Direct Feed' : 'Network API Push'}
                           </span>
                           <button
                             type="button"
                             onClick={() => setSelectedDeviceId(device.id)}
-                            className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${
-                              isSelected ? 'bg-sky-500 text-slate-950 font-bold' : 'text-sky-400 hover:text-sky-300'
+                            className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
+                              isSelected ? 'bg-sky-500 text-slate-950' : 'text-sky-400 hover:text-sky-300'
                             }`}
                           >
                             {isSelected ? 'Active Target' : 'Select'}
@@ -1416,12 +1607,12 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                         </div>
 
                         {/* Copyable API key */}
-                        <div className="mt-2 flex items-center justify-between bg-slate-950 px-2 py-1 rounded border border-white/5 text-[10px] font-mono text-slate-400">
-                          <span className="truncate max-w-[170px]">{device.device_api_key}</span>
+                        <div className="mt-2 flex items-center justify-between bg-slate-950 px-2.5 py-1 rounded-lg border border-white/5 text-[10.5px] font-mono text-slate-400">
+                          <span className="truncate">{device.device_api_key}</span>
                           <button
                             type="button"
                             onClick={() => handleCopyApiKey(device.device_api_key)}
-                            className="text-sky-400 hover:text-sky-300 ml-1 shrink-0"
+                            className="text-sky-400 hover:text-sky-300 ml-2 shrink-0"
                             title="Copy API Key"
                           >
                             {copiedKey === device.device_api_key ? (
@@ -1437,23 +1628,22 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                 )}
               </div>
 
-              {/* Integration Info Box */}
-              <div className="p-3.5 rounded-xl bg-sky-950/20 border border-sky-500/20 text-[11px] text-slate-300 space-y-1.5">
+              {/* Integration Info Box Pinned Cleanly at Bottom */}
+              <div className="mt-auto shrink-0 p-3.5 rounded-xl bg-sky-950/20 border border-sky-500/20 text-[11px] text-slate-300 space-y-1.5">
                 <div className="font-semibold text-sky-400 flex items-center space-x-1.5">
-                  <Key className="w-3.5 h-3.5" />
+                  <Key className="w-3.5 h-3.5 shrink-0" />
                   <span>Machine Push Integration</span>
                 </div>
-                <p className="text-slate-400 leading-relaxed text-[10px]">
+                <p className="text-slate-400 leading-relaxed text-[11px]">
                   To push fundus captures directly from an automated imaging device, include the <code className="text-sky-300">X-Device-Key</code> header with your machine's secret key to <code className="text-sky-300">POST /api/v1/doctor/device-capture</code>.
                 </p>
               </div>
             </div>
 
-            {/* RIGHT COLUMN (8 Cols): Live Retinal Capture Studio */}
-            <div className="lg:col-span-8 bg-[#0F172A] border border-white/10 rounded-2xl p-5 shadow-xl space-y-5">
-              
+            {/* RIGHT COLUMN (8 Cols): Equal-Height Live Retinal Camera Panel */}
+            <div className="lg:col-span-8 min-w-0 h-full flex flex-col justify-between gap-4 bg-[#0b1324] border border-white/10 rounded-2xl p-5 shadow-xl">
               {/* Camera Selector Bar */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-xl bg-slate-900 border border-white/5">
+              <div className="shrink-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/75 border border-white/10">
                 <div className="flex items-center space-x-2 text-xs">
                   <Video className="w-4 h-4 text-sky-400 shrink-0" />
                   <span className="text-slate-300 font-medium">Video Source:</span>
@@ -1465,7 +1655,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                         startCamera(e.target.value);
                       }
                     }}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-white/10 text-white text-xs focus:outline-none focus:ring-1 focus:ring-sky-500 max-w-[220px]"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/10 text-white text-xs focus:outline-none focus:border-sky-400 max-w-[240px]"
                   >
                     {videoDevices.length === 0 ? (
                       <option value="">Default Video Camera</option>
@@ -1484,7 +1674,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                     <button
                       type="button"
                       onClick={() => startCamera()}
-                      className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center space-x-1.5 transition-colors shadow-sm"
+                      className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs flex items-center space-x-1.5 transition-colors shadow-sm"
                     >
                       <Play className="w-3.5 h-3.5 fill-current" />
                       <span>Start Stream</span>
@@ -1503,8 +1693,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
               </div>
 
               {/* Viewfinder Window */}
-              <div className="relative aspect-video max-h-[440px] w-full rounded-2xl overflow-hidden bg-slate-950 border-2 border-dashed border-sky-500/30 flex items-center justify-center shadow-2xl">
-                
+              <div className="relative flex-1 min-h-[260px] max-h-[360px] w-full rounded-xl overflow-hidden bg-slate-950 border-2 border-dashed border-sky-500/30 flex items-center justify-center shadow-inner">
                 {/* Case 1: Frozen Captured Frame */}
                 {capturedPreviewUrl ? (
                   <div className="relative w-full h-full flex items-center justify-center bg-black">
@@ -1513,7 +1702,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                       alt="Captured retina"
                       className="max-h-full max-w-full object-contain"
                     />
-                    <div className="absolute top-4 left-4 bg-emerald-500/90 text-slate-950 font-black text-xs px-3 py-1 rounded-full shadow-lg flex items-center space-x-1.5">
+                    <div className="absolute top-3 left-3 bg-emerald-500/90 text-slate-950 font-bold text-xs px-3 py-1 rounded-full shadow-lg flex items-center space-x-1.5">
                       <Check className="w-3.5 h-3.5" />
                       <span>Frame Captured</span>
                     </div>
@@ -1531,28 +1720,27 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
 
                     {/* Retinal Alignment Overlay Guide */}
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                      <div className="w-56 h-56 sm:w-72 sm:h-72 rounded-full border-2 border-dashed border-sky-400/60 shadow-[0_0_30px_rgba(56,189,248,0.3)] animate-pulse flex items-center justify-center">
+                      <div className="w-52 h-52 sm:w-64 sm:h-64 rounded-full border-2 border-dashed border-sky-400/60 shadow-[0_0_30px_rgba(56,189,248,0.3)] animate-pulse flex items-center justify-center">
                         <div className="w-20 h-20 rounded-full border border-sky-300/40" />
                       </div>
-                      {/* Crosshairs */}
                       <div className="absolute w-full h-[1px] bg-sky-400/20" />
                       <div className="absolute h-full w-[1px] bg-sky-400/20" />
-                      
-                      <div className="absolute bottom-6 bg-slate-900/80 backdrop-blur-md px-3.5 py-1 rounded-full text-[11px] font-mono text-sky-300 border border-sky-500/30">
+
+                      <div className="absolute bottom-4 bg-slate-900/85 backdrop-blur-md px-3.5 py-1 rounded-full text-[11px] font-mono text-sky-300 border border-sky-500/30">
                         Align pupil & retina within focal circle
                       </div>
                     </div>
                   </div>
                 ) : (
                   /* Case 3: Offline / No Active Stream */
-                  <div className="p-8 text-center space-y-4 max-w-md">
-                    <div className="w-16 h-16 rounded-2xl bg-sky-500/10 border border-sky-500/20 text-sky-400 mx-auto flex items-center justify-center">
-                      <Eye className="w-8 h-8" />
+                  <div className="p-6 text-center space-y-3.5 max-w-md">
+                    <div className="w-14 h-14 rounded-2xl bg-sky-500/10 border border-sky-500/20 text-sky-400 mx-auto flex items-center justify-center">
+                      <Eye className="w-7 h-7" />
                     </div>
-                    <div>
-                      <h4 className="text-sm font-bold text-white">Live Retinal Camera Ready</h4>
-                      <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                        Click "Start Stream" above to connect your USB fundus adapter or webcam, or select a test retinal image from disk.
+                    <div className="space-y-1">
+                      <h4 className="text-sm font-semibold text-white">Live Retinal Camera Ready</h4>
+                      <p className="text-xs text-slate-400 leading-relaxed">
+                        Click "Start Stream" above to connect your USB fundus adapter or webcam, or load a fundus photo from disk.
                       </p>
                     </div>
 
@@ -1581,7 +1769,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                 {isAnalyzingCapture && (
                   <div className="absolute inset-0 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center space-y-3 z-30">
                     <div className="w-10 h-10 border-2 border-sky-400 border-t-transparent rounded-full animate-spin" />
-                    <div className="text-sm font-bold text-white font-heading">
+                    <div className="text-sm font-semibold text-white">
                       Running AI Retinal Screening...
                     </div>
                     <p className="text-xs text-slate-400">
@@ -1593,99 +1781,112 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
 
               {/* Error Banner */}
               {captureError && (
-                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center space-x-2">
+                <div className="shrink-0 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center space-x-2">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                   <span>{captureError}</span>
                 </div>
               )}
 
-              {/* Patient Intake Fields for this Capture */}
-              <div className="p-4 rounded-xl bg-slate-900/60 border border-white/5 space-y-4">
-                <div className="text-xs font-bold text-slate-300 uppercase tracking-wider font-mono">
-                  Patient & Scan Identification
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                  <div className="sm:col-span-2">
-                    <label className="block text-[11px] text-slate-400 mb-1">Patient Name</label>
-                    <input
-                      type="text"
-                      value={capturePatientName}
-                      onChange={(e) => setCapturePatientName(e.target.value)}
-                      placeholder="Patient Full Name"
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-white/10 text-white text-xs focus:outline-none focus:ring-1 focus:ring-sky-500"
-                    />
+              {/* Bottom Patient Intake & Capture Actions */}
+              <div className="shrink-0 space-y-3">
+                <div className="p-3.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-3">
+                  <div className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                    Patient & Scan Identification
                   </div>
 
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Age</label>
-                    <input
-                      type="number"
-                      value={capturePatientAge}
-                      onChange={(e) => setCapturePatientAge(parseInt(e.target.value, 10) || 50)}
-                      min={1}
-                      max={120}
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-white/10 text-white text-xs focus:outline-none focus:ring-1 focus:ring-sky-500"
-                    />
-                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Patient Name <span className="text-rose-400">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={capturePatientName}
+                        onChange={(e) => setCapturePatientName(e.target.value)}
+                        placeholder="e.g. Ramesh Kumar"
+                        className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-white/10 text-white text-xs focus:outline-none focus:border-sky-400"
+                      />
+                    </div>
 
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Eye Evaluated</label>
-                    <select
-                      value={captureEyeSide}
-                      onChange={(e) => setCaptureEyeSide(e.target.value as any)}
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-white/10 text-white text-xs focus:outline-none focus:ring-1 focus:ring-sky-500"
-                    >
-                      <option value="Right Eye (OD)">Right Eye (OD)</option>
-                      <option value="Left Eye (OS)">Left Eye (OS)</option>
-                    </select>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Phone (Optional)</label>
+                      <input
+                        type="tel"
+                        value={capturePatientPhone}
+                        onChange={(e) => setCapturePatientPhone(e.target.value)}
+                        placeholder="+91 98XXXXXXXX"
+                        className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-white/10 text-white text-xs focus:outline-none focus:border-sky-400"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Age</label>
+                      <input
+                        type="number"
+                        value={capturePatientAge}
+                        onChange={(e) => setCapturePatientAge(parseInt(e.target.value, 10) || 50)}
+                        min={1}
+                        max={120}
+                        className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-white/10 text-white text-xs focus:outline-none focus:border-sky-400"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Eye Evaluated</label>
+                      <select
+                        value={captureEyeSide}
+                        onChange={(e) => setCaptureEyeSide(e.target.value as any)}
+                        className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-white/10 text-white text-xs focus:outline-none focus:border-sky-400"
+                      >
+                        <option value="Right Eye (OD)">Right Eye (OD)</option>
+                        <option value="Left Eye (OS)">Left Eye (OS)</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              {/* Capture & Run Action Buttons */}
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
-                <div className="flex items-center space-x-2">
-                  {isStreaming && !capturedPreviewUrl && (
-                    <button
-                      type="button"
-                      onClick={captureFrame}
-                      className="px-6 py-3 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-xs sm:text-sm flex items-center space-x-2 shadow-lg shadow-sky-500/25 transition-all active:scale-95"
-                    >
-                      <Camera className="w-4 h-4" />
-                      <span>Capture Eye Image</span>
-                    </button>
-                  )}
+                {(isStreaming || capturedPreviewUrl) && (
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+                    <div className="flex items-center space-x-2">
+                      {isStreaming && !capturedPreviewUrl && (
+                        <button
+                          type="button"
+                          onClick={captureFrame}
+                          className="px-5 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs sm:text-sm flex items-center space-x-2 shadow-lg shadow-sky-500/25 transition-all active:scale-95"
+                        >
+                          <Camera className="w-4 h-4" />
+                          <span>Capture Eye Image</span>
+                        </button>
+                      )}
 
-                  {capturedPreviewUrl && (
-                    <button
-                      type="button"
-                      onClick={retakeFrame}
-                      className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs flex items-center space-x-1.5 transition-colors"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Retake</span>
-                    </button>
-                  )}
-                </div>
+                      {capturedPreviewUrl && (
+                        <button
+                          type="button"
+                          onClick={retakeFrame}
+                          className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs flex items-center space-x-1.5 transition-colors"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Retake</span>
+                        </button>
+                      )}
+                    </div>
 
-                {capturedPreviewUrl && (
-                  <button
-                    type="button"
-                    onClick={handleAnalyzeCapture}
-                    disabled={isAnalyzingCapture}
-                    className="w-full sm:w-auto px-7 py-3 rounded-xl bg-gradient-to-r from-amber-400 to-amber-300 hover:from-amber-300 hover:to-amber-200 text-slate-950 font-black text-xs sm:text-sm flex items-center justify-center space-x-2 shadow-lg shadow-amber-400/25 transition-all active:scale-95 disabled:opacity-50"
-                  >
-                    <Sparkles className="w-4 h-4 text-slate-950" />
-                    <span>Run AI Analysis →</span>
-                  </button>
+                    {capturedPreviewUrl && (
+                      <button
+                        type="button"
+                        onClick={handleAnalyzeCapture}
+                        disabled={isAnalyzingCapture}
+                        className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-300 hover:from-amber-300 hover:to-amber-200 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center space-x-2 shadow-lg shadow-amber-400/25 transition-all active:scale-95 disabled:opacity-50"
+                      >
+                        <Sparkles className="w-4 h-4 text-slate-950" />
+                        <span>Run AI Analysis →</span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
-
             </div>
-
           </div>
-
         </div>
       )}
 

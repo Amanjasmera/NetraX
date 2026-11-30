@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Header, NavigationTab } from './components/Header';
+import React, { useState, useEffect, useRef } from 'react';
+import { Header, NavigationTab, DoctorSectionTab } from './components/Header';
 import { HomeView } from './components/HomeView';
 import { PatientIntake, ActivePatientState } from './components/PatientIntake';
 import { DemoModeView } from './components/DemoModeView';
@@ -12,19 +12,21 @@ import { AuthModal } from './components/AuthModal';
 import { DoctorPortal } from './components/DoctorPortal';
 import { Language } from './utils/language';
 import { ScreeningDetail, ScreeningListItem, UserProfile } from './types';
-import { uploadAndAnalyzeScreening, listScreenings, getScreeningDetail, getStoredUser, clearAuthSession } from './services/api';
-import { Stethoscope, AlertTriangle, Eye, ShieldAlert, LogIn, Lock, ExternalLink, Sparkles } from 'lucide-react';
+import { uploadAndAnalyzeScreening, listScreenings, getScreeningDetail, getStoredUser, getAuthToken, clearAuthSession } from './services/api';
+import { FileText, PlusCircle, AlertTriangle, Eye, ShieldAlert, LogIn, Lock } from 'lucide-react';
 
 const initialPatientState: ActivePatientState = {
-  name: 'Rajesh Sharma',
-  age: 58,
+  name: '',
+  age: 0,
   gender: 'Male',
   eyeSide: 'RIGHT',
-  historyItems: ['Diabetes (Type 1 or 2)'],
-  historyNote: '7 yrs, on metformin',
-  symptomsItems: ['Blurred Vision'],
-  symptomsNote: 'Noticeable for last 2 months',
-  combinedHistory: 'Diabetes (Type 1 or 2) (7 yrs, on metformin) • Symptoms: Blurred Vision [Noticeable for last 2 months]',
+  phone: '',
+  email: '',
+  historyItems: [],
+  historyNote: '',
+  symptomsItems: [],
+  symptomsNote: '',
+  combinedHistory: '',
 };
 
 export default function App() {
@@ -35,7 +37,13 @@ export default function App() {
   const [authRolePref, setAuthRolePref] = useState<'user' | 'doctor'>('user');
   const [authNoticeMessage, setAuthNoticeMessage] = useState<string | null>(null);
 
-  const isDoctor = currentUser?.role?.toLowerCase() === 'doctor';
+  const isDoctor = ['doctor', 'clinician', 'admin'].includes((currentUser?.role || '').toLowerCase());
+  const [doctorTab, setDoctorTab] = useState<DoctorSectionTab>(() =>
+    new URLSearchParams(window.location.search).get('tab') === 'machine-capture'
+      ? 'machine-capture'
+      : 'queue'
+  );
+  const [doctorPendingCount, setDoctorPendingCount] = useState<number | null>(null);
 
   // Default active tab based on role and URL parameters
   const [activeTab, setActiveTab] = useState<NavigationTab>(() => {
@@ -44,17 +52,19 @@ export default function App() {
     const user = getStoredUser();
 
     if (user) {
-      if (user.role?.toLowerCase() === 'doctor') {
-        if (tabParam && ['info', 'doctor-portal', 'home', 'demo'].includes(tabParam)) {
-          return tabParam;
+      const userIsDoctor = ['doctor', 'clinician', 'admin'].includes((user.role || '').toLowerCase());
+      if (
+        tabParam &&
+        ['info', 'home', 'demo', 'intake', 'studio', 'review', 'doctor-portal', 'machine-capture'].includes(
+          tabParam
+        )
+      ) {
+        if (!userIsDoctor && (tabParam === 'doctor-portal' || tabParam === 'machine-capture')) {
+          return 'intake';
         }
-        return 'doctor-portal';
-      } else {
-        if (tabParam && ['info', 'home', 'demo', 'intake', 'studio', 'review'].includes(tabParam)) {
-          return tabParam;
-        }
-        return 'intake';
+        return tabParam === 'doctor-portal' ? 'review' : tabParam;
       }
+      return userIsDoctor ? 'review' : 'intake';
     }
 
     // Guest / Unauthenticated: Default to 'home', or 'info'/'demo' if explicitly requested
@@ -77,18 +87,42 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [iqaRejection, setIqaRejection] = useState<string | null>(null);
 
-  // Modals
+  // Modals & Studio Upload Drawer
   const [isReviewOpen, setIsReviewOpen] = useState(false);
   const [isReportOpen, setIsReportOpen] = useState(false);
   const [isAuthOpen, setIsAuthOpen] = useState(false);
+  const [showStudioUploader, setShowStudioUploader] = useState(false);
+  const infoIframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  const syncIframeAuth = (user: UserProfile | null) => {
+    try {
+      infoIframeRef.current?.contentWindow?.postMessage(
+        { type: 'NETRAX_AUTH_STATE', user },
+        window.location.origin
+      );
+    } catch {
+      // Ignore cross-origin frame sync errors
+    }
+  };
 
   const handleAuthSuccess = (user: UserProfile, _token: string) => {
+    setScreeningsList([]);
+    setActiveScreening(null);
     setCurrentUser(user);
     setAuthNoticeMessage(null);
-    if (user.role?.toLowerCase() === 'doctor') {
-      handleTabChange('doctor-portal');
+    const nextIsDoctor = ['doctor', 'clinician', 'admin'].includes((user.role || '').toLowerCase());
+    setDoctorTab('queue');
+    if (nextIsDoctor) {
+      setActiveTab('review');
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', 'review');
+      window.history.replaceState({}, '', url.toString());
     } else {
-      handleTabChange('intake');
+      setDoctorPendingCount(null);
+      setActiveTab('intake');
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', 'intake');
+      window.history.replaceState({}, '', url.toString());
     }
     loadInitialData();
   };
@@ -96,16 +130,25 @@ export default function App() {
   const handleLogout = () => {
     clearAuthSession();
     setCurrentUser(null);
+    setScreeningsList([]);
+    setActiveScreening(null);
+    setActivePatient(initialPatientState);
+    setShowStudioUploader(false);
+    setDoctorTab('queue');
+    setDoctorPendingCount(null);
     setAuthNoticeMessage(null);
     setActiveTab('home');
     const url = new URL(window.location.href);
     url.searchParams.set('tab', 'home');
     window.history.replaceState({}, '', url.toString());
-    loadInitialData();
   };
 
-  // Fetch initial screening registry list if user is logged in
+  // Fetch screening list strictly when authenticated (backend scopes to user's own uploads)
   const loadInitialData = async () => {
+    if (!getStoredUser() || !getAuthToken()) {
+      setScreeningsList([]);
+      return;
+    }
     try {
       const res = await listScreenings(1, 50);
       setScreeningsList(res.items);
@@ -115,39 +158,89 @@ export default function App() {
   };
 
   useEffect(() => {
-    loadInitialData();
+    syncIframeAuth(currentUser);
+  }, [currentUser, activeTab]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'NETRAX_NAV' && data.tab) {
+        handleTabChange(data.tab as NavigationTab);
+      } else if (data.type === 'NETRAX_AUTH_OPEN') {
+        setAuthRolePref(data.role === 'doctor' ? 'doctor' : 'user');
+        setAuthNoticeMessage(null);
+        setIsAuthOpen(true);
+      } else if (data.type === 'NETRAX_LOGOUT') {
+        handleLogout();
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  });
+
+  useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const tabParam = params.get('tab') as NavigationTab | null;
+    const authParam = params.get('auth');
     const user = getStoredUser();
+
+    if (user) {
+      loadInitialData();
+    } else {
+      setScreeningsList([]);
+    }
+
+    if (authParam === 'login' && !user) {
+      setAuthRolePref('user');
+      setAuthNoticeMessage(null);
+      setIsAuthOpen(true);
+    }
+
+    const userIsDoctor = Boolean(
+      user && ['doctor', 'clinician', 'admin'].includes((user.role || '').toLowerCase())
+    );
 
     if (!user) {
       // If unauthenticated visitor tries to access any protected tab via URL
-      if (tabParam && ['intake', 'studio', 'review', 'doctor-portal'].includes(tabParam)) {
+      if (
+        tabParam &&
+        ['intake', 'studio', 'review', 'doctor-portal', 'machine-capture'].includes(tabParam)
+      ) {
         setActiveTab('home');
-        setAuthRolePref(tabParam === 'doctor-portal' ? 'doctor' : 'user');
-        setAuthNoticeMessage("Please log in to access this feature.");
+        setAuthRolePref(
+          tabParam === 'doctor-portal' || tabParam === 'machine-capture' ? 'doctor' : 'user'
+        );
+        setAuthNoticeMessage('Please log in to access this feature.');
         setIsAuthOpen(true);
         const url = new URL(window.location.href);
         url.searchParams.set('tab', 'home');
         window.history.replaceState({}, '', url.toString());
       }
-    } else if (user.role?.toLowerCase() !== 'doctor' && tabParam === 'doctor-portal') {
-      // User trying to access doctor portal
+    } else if (!userIsDoctor && (tabParam === 'doctor-portal' || tabParam === 'machine-capture')) {
+      // Non-doctor user trying to access doctor-only routes
       setActiveTab('intake');
+      setError('Access Denied: Machine Capture and Doctor Review are restricted to certified clinicians.');
       const url = new URL(window.location.href);
       url.searchParams.set('tab', 'intake');
       window.history.replaceState({}, '', url.toString());
-    } else if (user.role?.toLowerCase() === 'doctor' && tabParam && ['intake', 'studio', 'review'].includes(tabParam)) {
-      // Doctor trying to access user intake tabs
-      setActiveTab('doctor-portal');
+    } else if (userIsDoctor && tabParam === 'machine-capture') {
+      setDoctorTab('machine-capture');
+      setActiveTab('machine-capture');
+    } else if (userIsDoctor && (!tabParam || tabParam === 'doctor-portal')) {
+      setDoctorTab('queue');
+      setActiveTab('review');
       const url = new URL(window.location.href);
-      url.searchParams.set('tab', 'doctor-portal');
+      url.searchParams.set('tab', 'review');
       window.history.replaceState({}, '', url.toString());
     }
   }, []);
 
   const handleTabChange = (tab: NavigationTab) => {
-    // 1. Public Access: 'info', 'home' and 'demo' are open to everyone without login
+    setError(null);
+
+    // 1. Public Access: 'info', 'home' and 'demo' are open to everyone (including logged-in Doctors)
     if (tab === 'info' || tab === 'home' || tab === 'demo') {
       setActiveTab(tab);
       const url = new URL(window.location.href);
@@ -156,29 +249,44 @@ export default function App() {
       return;
     }
 
-    // 2. Strict Login Gate: 'intake', 'studio', 'review', and 'doctor-portal' require login
+    // 2. Strict Login Gate: 'intake', 'studio', 'review', 'doctor-portal', and 'machine-capture' require login
     if (!currentUser) {
-      setAuthRolePref(tab === 'doctor-portal' ? 'doctor' : 'user');
-      setAuthNoticeMessage("Please log in to access this feature.");
+      setAuthRolePref(tab === 'doctor-portal' || tab === 'machine-capture' ? 'doctor' : 'user');
+      setAuthNoticeMessage('Please log in to access this feature.');
       setIsAuthOpen(true);
       return;
     }
 
-    // 3. Doctor Portal Gate: strictly requires doctor role
-    if (tab === 'doctor-portal') {
-      if (currentUser.role?.toLowerCase() !== 'doctor') {
-        setError("Access Denied: The Doctor Portal is restricted exclusively to certified ophthalmologists.");
+    // 3. Doctor-Only Gate: strictly requires doctor/clinician/admin role for Doctor Portal & Machine Capture
+    if (tab === 'doctor-portal' || tab === 'machine-capture') {
+      if (!isDoctor) {
+        setError(
+          'Access Denied: Machine Capture and the Doctor Portal are restricted exclusively to certified ophthalmologists.'
+        );
         return;
       }
-    }
-
-    // 4. Clinician Workspace Focus: Doctors stay focused in doctor-portal
-    if (currentUser.role?.toLowerCase() === 'doctor' && ['intake', 'studio', 'review'].includes(tab)) {
-      setActiveTab('doctor-portal');
+      if (tab === 'machine-capture') {
+        setDoctorTab('machine-capture');
+        setActiveTab('machine-capture');
+        const url = new URL(window.location.href);
+        url.searchParams.set('tab', 'machine-capture');
+        window.history.replaceState({}, '', url.toString());
+        return;
+      }
+      setDoctorTab('queue');
+      setActiveTab('review');
       const url = new URL(window.location.href);
-      url.searchParams.set('tab', 'doctor-portal');
+      url.searchParams.set('tab', 'review');
       window.history.replaceState({}, '', url.toString());
       return;
+    }
+
+    if (tab === 'review') {
+      if (isDoctor) {
+        setDoctorTab('queue');
+      } else {
+        loadInitialData();
+      }
     }
 
     setActiveTab(tab);
@@ -226,6 +334,7 @@ export default function App() {
       if (activeTab === 'intake') {
         setActiveTab('studio');
       }
+      setShowStudioUploader(false);
 
       const res = await listScreenings(1, 50);
       setScreeningsList(res.items);
@@ -278,12 +387,19 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#04070d] text-[#eaf3ff] flex flex-col font-sans selection:bg-[#35b6ff] selection:text-[#04070d]">
-      {/* Top Header: NETRA X Dynamic Role-Based Navigation Bar */}
+    <div className="min-h-screen w-full overflow-x-clip bg-[#04070d] text-[#eaf3ff] flex flex-col font-sans selection:bg-[#35b6ff] selection:text-[#04070d]">
+      {/* Single Unified Navigation Bar rendered identically across every view */}
       <Header
         activeTab={activeTab}
         onTabChange={handleTabChange}
         currentUser={currentUser}
+        doctorTab={doctorTab}
+        onDoctorTabChange={(section) => {
+          if (isDoctor) {
+            setDoctorTab(section);
+          }
+        }}
+        doctorPendingCount={doctorPendingCount}
         onOpenAuth={() => {
           setAuthRolePref('user');
           setAuthNoticeMessage(null);
@@ -292,8 +408,20 @@ export default function App() {
         onLogout={handleLogout}
       />
 
-      {/* Main Content Area */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-28 md:pb-10">
+      {/* VIEW: FULL-SCREEN EDGE-TO-EDGE INTERACTIVE EYE & CLINICAL GUIDE (INFO) */}
+      {activeTab === 'info' ? (
+        <div className="fixed inset-0 w-full h-[100dvh] bg-[#04070d] overflow-hidden z-10">
+          <iframe
+            ref={infoIframeRef}
+            src="/prototype.html?embed=1"
+            title="NETRA X Interactive Eye Explorer"
+            onLoad={() => syncIframeAuth(currentUser)}
+            className="w-full h-full border-0 block"
+          />
+        </div>
+      ) : (
+      /* Main Content Area for Standard React Views */
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 pt-20 sm:pt-24 pb-24 lg:pb-10">
         
         {/* Global Error Notification */}
         {error && (
@@ -313,7 +441,7 @@ export default function App() {
         )}
 
         {/* Guest Lock Screen Barrier if guest somehow lands on protected tabs */}
-        {!currentUser && !['home', 'demo'].includes(activeTab) && (
+        {!currentUser && !['home', 'demo', 'info'].includes(activeTab) && (
           <div className="min-h-[500px] flex items-center justify-center p-4">
             <div className="max-w-md w-full p-8 rounded-3xl bg-[#0F172A] border border-sky-500/30 text-center shadow-2xl space-y-5 animate-fade-in">
               <div className="w-16 h-16 rounded-2xl bg-sky-500/10 border border-sky-500/20 text-sky-400 mx-auto flex items-center justify-center">
@@ -346,63 +474,6 @@ export default function App() {
                   Explore Demo Mode
                 </button>
               </div>
-            </div>
-          </div>
-        )}
-
-        {/* VIEW: INTERACTIVE EYE & CLINICAL GUIDE (INFO) (Public) */}
-        {activeTab === 'info' && (
-          <div className="w-full space-y-4 py-2 animate-fade-in">
-            {/* Header Telemetry Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5 rounded-3xl bg-gradient-to-r from-[#081222] via-[#0b172a] to-[#081222] border border-sky-500/30 backdrop-blur-xl shadow-2xl">
-              <div className="flex items-center space-x-3 sm:space-x-4">
-                <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-sky-500/20 border border-sky-400/40 text-sky-400 flex items-center justify-center shadow-[0_0_20px_rgba(56,189,248,0.35)] shrink-0">
-                  <Eye className="w-5 h-5 sm:w-6 sm:h-6 text-[#35b6ff]" />
-                </div>
-                <div>
-                  <div className="flex items-center space-x-2">
-                    <h2 className="text-base sm:text-xl font-bold text-white font-heading">
-                      NETRA X — Retinal Screening, Explained
-                    </h2>
-                    <span className="text-[10px] font-mono uppercase px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30 hidden sm:inline-block">
-                      Interactive 3D HUD
-                    </span>
-                  </div>
-                  <p className="text-xs sm:text-sm text-slate-300 mt-0.5 font-sans">
-                    Explore 3D ocular anatomy, multi-stage DR simulation, lesion segmentations, and clinical precautions.
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center space-x-2.5">
-                <button
-                  type="button"
-                  onClick={() => handleTabChange('demo')}
-                  className="px-3.5 py-2 rounded-xl bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/30 text-amber-300 text-xs font-semibold flex items-center space-x-1.5 transition-all shadow-sm"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Try Demo Mode</span>
-                </button>
-                <a
-                  href="/prototype.html"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center space-x-1.5 transition-all shadow-[0_0_15px_rgba(56,189,248,0.3)]"
-                  title="Open Interactive Explorer Fullscreen in New Tab"
-                >
-                  <span>Fullscreen</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-              </div>
-            </div>
-
-            {/* Embedded 3D WebGL Three.js Canvas Frame */}
-            <div className="w-full h-[78vh] sm:h-[84vh] rounded-3xl overflow-hidden border border-sky-500/30 shadow-[0_0_50px_rgba(4,7,13,0.9)] bg-[#04070d]">
-              <iframe
-                src="/prototype.html"
-                title="NETRA X Interactive Eye Explorer"
-                className="w-full h-full border-0"
-              />
             </div>
           </div>
         )}
@@ -442,8 +513,8 @@ export default function App() {
           />
         )}
 
-        {/* VIEW 2: PATIENT INTAKE (Step 1 Entry for Real Patients - Logged In Users Only) */}
-        {currentUser && !isDoctor && activeTab === 'intake' && (
+        {/* VIEW 2: PATIENT INTAKE (Step 1 Entry for Real Patients - Logged In Users & Doctors) */}
+        {currentUser && activeTab === 'intake' && (
           <PatientIntake
             lang={lang}
             initialPatient={activePatient}
@@ -455,141 +526,203 @@ export default function App() {
           />
         )}
 
-        {/* VIEW 3: DIAGNOSTIC STUDIO (Focused Scan & Results - Logged In Users Only) */}
-        {currentUser && !isDoctor && activeTab === 'studio' && (
+        {/* VIEW 3: EYE SCAN & UNIFIED RESULT WORKSPACE */}
+        {currentUser && activeTab === 'studio' && (
           <div className="space-y-6 pop-in">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
-              
-              {/* Left Column: Focused Image Upload & IQA (5 Cols) */}
-              <div className="lg:col-span-5">
-                <ImageUploader
-                  lang={lang}
-                  patient={activePatient}
-                  onAnalyze={handleAnalyze}
-                  isLoading={isLoading}
-                  onEditPatient={() => setActiveTab('intake')}
-                />
-              </div>
-
-              {/* Right Column: Clean Results Canvas (7 Cols) */}
-              <div className="lg:col-span-7">
-                {isLoading ? (
-                  <div className="min-h-[460px] glass-panel p-8 sm:p-12 rounded-2xl shadow-2xl flex flex-col items-center justify-center text-center space-y-5 border border-sky-500/30 bg-slate-950/80 pop-in">
-                    <div className="relative w-28 h-28 flex items-center justify-center">
-                      <div className="absolute inset-0 rounded-full border-2 border-dashed border-sky-400 animate-radar-sweep" />
-                      <div className="absolute inset-3 rounded-full border border-sky-400/50 animate-radar-pulse" />
-                      <div className="w-14 h-14 rounded-full bg-slate-900 border-2 border-sky-400 flex items-center justify-center text-sky-300 shadow-[0_0_24px_rgba(56,189,248,0.5)]">
-                        <Eye className="w-7 h-7 text-sky-400 animate-pulse" />
-                      </div>
-                    </div>
-                    <div className="space-y-1.5 max-w-sm">
-                      <h3 className="font-heading font-black text-base text-white">
-                        {lang === 'hi' ? 'एआई सूक्ष्मरक्तवाहिका विश्लेषण जारी है...' : 'Analyzing Retinal Microvasculature...'}
-                      </h3>
-                      <p className="text-xs text-sky-300 font-medium animate-pulse">
-                        {lang === 'hi' ? 'कृपया प्रतीक्षा करें • 15 सेकंड में क्लिनिकल ग्रेडिंग' : 'Evaluating lesions, Grad-CAM heatmaps & ICDR grade (15s)'}
-                      </p>
-                    </div>
+            {isLoading ? (
+              <div className="min-h-[420px] glass-panel p-8 sm:p-12 rounded-2xl shadow-xl flex flex-col items-center justify-center text-center space-y-5 border border-sky-500/30 bg-[#0a1324]/90 pop-in">
+                <div className="relative w-24 h-24 flex items-center justify-center">
+                  <div className="absolute inset-0 rounded-full border-2 border-dashed border-sky-400 animate-radar-sweep" />
+                  <div className="w-14 h-14 rounded-full bg-slate-900 border-2 border-sky-400 flex items-center justify-center text-sky-300">
+                    <Eye className="w-7 h-7 text-sky-400 animate-pulse" />
                   </div>
-                ) : iqaRejection ? (
-                  <div className="min-h-[460px] glass-panel p-8 sm:p-12 border-2 border-rose-500/70 bg-rose-950/40 rounded-2xl shadow-2xl flex flex-col items-center justify-center text-center space-y-5 pop-in">
-                    <div className="w-16 h-16 rounded-2xl bg-rose-900/60 border border-rose-500/80 flex items-center justify-center text-rose-300 shadow-[0_0_24px_rgba(244,63,94,0.4)]">
-                      <ShieldAlert className="w-9 h-9 text-rose-400" />
-                    </div>
-                    <div className="max-w-md space-y-2.5">
-                      <h3 className="font-heading font-black text-base sm:text-lg text-rose-200 uppercase tracking-wide">
-                        Quality Check Failed: Retinal Scan Unreadable / Non-Retinal
-                      </h3>
-                      <p className="text-xs sm:text-sm text-rose-300/90 leading-relaxed font-medium">
-                        Image rejected due to severe blur, low illumination, or non-retinal artifact. Diagnosis stopped to prevent medical misdiagnosis. Please capture a clear fundus photo.
-                      </p>
-                      <div className="pt-2">
-                        <span className="inline-block px-3 py-1 rounded-full text-xs font-bold bg-emerald-950/80 text-emerald-300 border border-emerald-500/40">
-                          ₹0 Waived — Zero-Charge Billing Protection Active
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                ) : activeScreening && (activeScreening.iqa?.passed && activeScreening.iqa_passed !== false) ? (
-                  <DiagnosticStudio
-                    screening={activeScreening}
-                    lang={lang}
-                    userRole={currentUser?.role}
-                    onOpenReview={() => setIsReviewOpen(true)}
-                    onOpenReport={() => setIsReportOpen(true)}
-                    onUpdateScreening={(updated) => {
-                      setActiveScreening(updated);
-                      listScreenings(1, 50).then((res) => setScreeningsList(res.items));
-                    }}
-                  />
-                ) : (
-                  <div className="min-h-[460px] glass-panel p-8 sm:p-12 rounded-2xl shadow-2xl flex flex-col items-center justify-center text-center text-slate-400 space-y-4 pop-in border border-sky-500/25 bg-slate-950/70">
-                    <div className="relative w-24 h-24 flex items-center justify-center mb-2">
-                      <div className="absolute inset-0 rounded-full border border-dashed border-sky-500/30 animate-radar-sweep pointer-events-none" />
-                      <div className="w-16 h-16 rounded-2xl bg-slate-900 border border-sky-500/30 flex items-center justify-center text-sky-400 shadow-[0_0_20px_rgba(53,182,255,0.25)]">
-                        <Eye className="w-8 h-8" />
-                      </div>
-                    </div>
-                    <div className="max-w-md space-y-2">
-                      <h3 className="font-heading font-black text-lg text-white">
-                        {lang === 'hi' ? 'आँख की फोटो अपलोड करें (Ready for Eye Scan)' : 'Ready for Eye Scan (आँख की फोटो अपलोड करें)'}
-                      </h3>
-                      <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-                        {lang === 'hi'
-                          ? `बाईं ओर मरीज ${activePatient.name} की ${activePatient.eyeSide === 'RIGHT' ? 'दाहिनी आँख (OD)' : 'बाईं आँख (OS)'} का फोटो अपलोड कर विश्लेषण प्रारंभ करें।`
-                          : `Upload a fundus photograph on the left for patient ${activePatient.name} (${activePatient.eyeSide === 'RIGHT' ? 'Right Eye - OD' : 'Left Eye - OS'}) to initiate automated AI grading.`}
-                      </p>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* VIEW 4: CLINICIAN REVIEW QUEUE (Logged In Users Only) */}
-        {currentUser && !isDoctor && activeTab === 'review' && (
-          <div className="space-y-6 pop-in">
-            <div className="glass-panel p-6 shadow-2xl flex items-center justify-between rounded-2xl border border-[rgba(70,170,255,0.2)]">
-              <div className="flex items-center space-x-3.5">
-                <div className="w-11 h-11 rounded-2xl bg-[#35b6ff]/20 text-[#35b6ff] flex items-center justify-center border border-[#35b6ff]/40 shadow-[0_0_16px_rgba(53,182,255,0.25)]">
-                  <Stethoscope className="w-6 h-6" />
                 </div>
-                <div>
-                  <h1 className="font-heading font-black text-xl text-white">
-                    Doctor Review & Clinical Triage Queue
-                  </h1>
-                  <p className="text-xs text-[#9ab0c9] mt-0.5">
-                    Ophthalmologist sign-off, AI grade confirmation/override, and clinical referral planning
+                <div className="space-y-1.5 max-w-sm">
+                  <h3 className="font-bold text-base text-white">
+                    Analyzing Eye Scan...
+                  </h3>
+                  <p className="text-xs text-sky-300 font-medium animate-pulse">
+                    Checking image quality, risk grade, and highlighted retinal areas
                   </p>
                 </div>
               </div>
-            </div>
+            ) : (activeScreening && (activeScreening.iqa?.passed && activeScreening.iqa_passed !== false)) || iqaRejection ? (
+              <div className="space-y-5">
+                {/* Compact New Scan Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-[#0a1324]/80 border border-white/10">
+                  <div className="text-xs text-slate-300">
+                    Showing scan result for <span className="font-bold text-white">{activeScreening?.patient?.full_name || activePatient.name || 'Patient'}</span>
+                  </div>
+                  <div className="flex items-center space-x-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('intake')}
+                      className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-xs font-semibold text-slate-300 hover:text-white transition"
+                    >
+                      Edit Patient Info
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowStudioUploader((v) => !v)}
+                      className="px-3.5 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/40 text-xs font-bold text-sky-300 transition"
+                    >
+                      {showStudioUploader ? 'Hide Photo Upload' : 'Scan Another Photo'}
+                    </button>
+                  </div>
+                </div>
 
-            <PatientHistoryTable
-              screenings={screeningsList}
-              lang={lang}
-              onSelectScreening={(id) => {
-                handleSelectScreening(id);
-                setIsReviewOpen(true);
-              }}
-            />
+                {showStudioUploader && (
+                  <div className="max-w-xl">
+                    <ImageUploader
+                      lang={lang}
+                      patient={activePatient}
+                      onAnalyze={handleAnalyze}
+                      isLoading={isLoading}
+                      onEditPatient={() => setActiveTab('intake')}
+                    />
+                  </div>
+                )}
+
+                {iqaRejection ? (
+                  <div className="min-h-[360px] glass-panel p-8 border-2 border-rose-500/60 bg-rose-950/35 rounded-2xl shadow-xl flex flex-col items-center justify-center text-center space-y-4 pop-in">
+                    <div className="w-14 h-14 rounded-2xl bg-rose-900/60 border border-rose-500/70 flex items-center justify-center text-rose-300">
+                      <ShieldAlert className="w-8 h-8 text-rose-400" />
+                    </div>
+                    <div className="max-w-md space-y-2">
+                      <h3 className="font-bold text-base sm:text-lg text-rose-200">
+                        Photo Too Blurry or Dark — Retake Needed
+                      </h3>
+                      <p className="text-xs sm:text-sm text-rose-200/90 leading-relaxed">
+                        {iqaRejection}
+                      </p>
+                      <div className="pt-2 flex flex-wrap justify-center gap-3">
+                        <span className="inline-block px-3 py-1 rounded-full text-xs font-bold bg-emerald-950/80 text-emerald-300 border border-emerald-500/40">
+                          ₹0 Charged — Quality Protection Active
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowStudioUploader(true)}
+                          className="px-4 py-1.5 rounded-full bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold transition"
+                        >
+                          Upload Clearer Photo
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  activeScreening && (
+                    <DiagnosticStudio
+                      screening={activeScreening}
+                      lang={lang}
+                      userRole={currentUser?.role}
+                      onOpenReview={() => setIsReviewOpen(true)}
+                      onOpenReport={() => setIsReportOpen(true)}
+                      onUpdateScreening={(updated) => {
+                        setActiveScreening(updated);
+                        listScreenings(1, 50).then((res) => setScreeningsList(res.items));
+                      }}
+                    />
+                  )
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                <div className="lg:col-span-5 min-w-0">
+                  <ImageUploader
+                    lang={lang}
+                    patient={activePatient}
+                    onAnalyze={handleAnalyze}
+                    isLoading={isLoading}
+                    onEditPatient={() => setActiveTab('intake')}
+                  />
+                </div>
+
+                <div className="lg:col-span-7 min-w-0 min-h-[420px] glass-panel p-8 sm:p-10 rounded-2xl shadow-xl flex flex-col items-center justify-center text-center text-slate-400 space-y-4 border border-sky-500/20 bg-[#0a1324]/80">
+                  <div className="w-16 h-16 rounded-2xl bg-slate-900 border border-sky-500/30 flex items-center justify-center text-sky-400">
+                    <Eye className="w-8 h-8" />
+                  </div>
+                  <div className="max-w-md space-y-2">
+                    <h3 className="font-bold text-lg text-white">
+                      Ready for Eye Scan
+                    </h3>
+                    <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                      Upload a clear retinal photo on the left for {activePatient.name || 'this patient'} ({activePatient.eyeSide === 'RIGHT' ? 'Right Eye' : 'Left Eye'}) to see the risk grade, highlighted spots, and doctor review options here.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* VIEW 5: DEDICATED REAL-WORLD DOCTOR PORTAL (Clinician Workspace - Doctors Only) */}
-        {currentUser && isDoctor && activeTab === 'doctor-portal' && (
-          <DoctorPortal
-            onNavigateHome={() => handleTabChange('home')}
-            onOpenLoginModal={() => {
-              setAuthRolePref('doctor');
-              setAuthNoticeMessage(null);
-              setIsAuthOpen(true);
-            }}
-          />
+        {/* VIEW 4: DOCTOR REVIEW / MACHINE CAPTURE / MY SCREENINGS */}
+        {currentUser &&
+          (activeTab === 'review' ||
+            activeTab === 'doctor-portal' ||
+            activeTab === 'machine-capture') && (
+          isDoctor ? (
+            <DoctorPortal
+              activeSection={activeTab === 'machine-capture' ? 'machine-capture' : doctorTab}
+              onSectionChange={(section) =>
+                handleTabChange(section === 'machine-capture' ? 'machine-capture' : 'review')
+              }
+              onPendingCountChange={(count) => setDoctorPendingCount(count)}
+              onNavigateHome={() => handleTabChange('home')}
+              onOpenLoginModal={() => {
+                setAuthRolePref('doctor');
+                setAuthNoticeMessage(null);
+                setIsAuthOpen(true);
+              }}
+            />
+          ) : (
+            <div className="space-y-6 pop-in">
+              <div className="glass-panel p-5 sm:p-6 shadow-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-[rgba(70,170,255,0.2)]">
+                <div className="flex items-center space-x-3.5 min-w-0">
+                  <div className="w-11 h-11 rounded-2xl bg-[#35b6ff]/20 text-[#35b6ff] flex items-center justify-center border border-[#35b6ff]/40 shadow-[0_0_16px_rgba(53,182,255,0.25)] shrink-0">
+                    <FileText className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <h1 className="font-heading font-black text-lg sm:text-xl text-white">
+                      My Submitted Screenings
+                    </h1>
+                    <p className="text-xs text-[#9ab0c9] mt-0.5">
+                      View the eye scans you submitted, track doctor verification status, and download reports.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  <span className="px-3 py-1.5 rounded-full text-xs font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                    {screeningsList.length} {screeningsList.length === 1 ? 'Submission' : 'Submissions'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleTabChange('intake')}
+                    className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-[#38bdf8] to-[#06b6d4] hover:from-[#7dd3fc] hover:to-[#22d3ee] text-[#04070d] font-bold text-xs transition shadow-md"
+                  >
+                    <PlusCircle className="w-4 h-4 shrink-0" />
+                    <span>New Checkup</span>
+                  </button>
+                </div>
+              </div>
+
+              <PatientHistoryTable
+                screenings={screeningsList}
+                lang={lang}
+                isUserView={true}
+                currentUserName={currentUser.full_name}
+                onStartNewCheckup={() => handleTabChange('intake')}
+                onGoToScan={() => handleTabChange('studio')}
+                onSelectScreening={(id) => {
+                  handleSelectScreening(id);
+                }}
+              />
+            </div>
+          )
         )}
 
       </main>
+      )}
 
       {/* Doctor Review Modal */}
       {isReviewOpen && activeScreening && (

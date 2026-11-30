@@ -13,7 +13,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status, UploadFile, File, Form, Header
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, and_, desc, case, cast, String as SqlString
+from sqlalchemy import or_, and_, not_, desc, case, cast, func, String as SqlString
 
 from app.database import get_db
 from app.models import Screening, Patient, DoctorReview, User, ClinicDevice
@@ -32,45 +32,44 @@ router = APIRouter(prefix="/doctor", tags=["Doctor Portal"])
 service = ScreeningService()
 
 
+def _completed_screening_expr():
+    """
+    Canonical mutually exclusive predicate classifying Completed Reviews.
+    Uses COALESCE so SQL NULL comparisons evaluate deterministically and
+    Pending Reviews + Completed Reviews == Total Screenings is strictly preserved.
+    """
+    return or_(
+        func.coalesce(Screening.approval_status, "") == "CLINICIAN_SIGNED_OFF",
+        func.coalesce(Screening.status, "") == "Doctor Verified",
+        and_(
+            func.coalesce(Screening.review_status, "").in_(["REVIEWED", "URGENT_FOLLOWUP"]),
+            func.coalesce(Screening.approval_status, "") != "RETAKE_REQUESTED",
+        ),
+    )
+
+
+def _high_risk_screening_expr():
+    """Stage 3-4 severe/proliferative classifications."""
+    return func.coalesce(Screening.icdr_grade, Screening.predicted_grade, 0) >= 3
+
+
 @router.get("/stats", response_model=DoctorStatsResponse, summary="Doctor Portal KPI Statistics")
 def get_doctor_portal_stats(
     current_user: User = Depends(require_doctor),
     db: Session = Depends(get_db)
 ):
     """
-    Returns high-level KPI metrics for the clinician workspace:
-    - Pending Reviews
-    - Urgent / High-Risk Cases (Grade 3–4)
-    - Completed Reviews
-    - Total Clinic Screenings
+    Returns deduplicated KPI metrics computed from live Screening rows:
+    - Pending Reviews + Completed Reviews === Total Screenings
+    - Urgent / High-Risk Cases (Stage 3-4)
     """
-    total_screenings = db.query(Screening).count()
+    completed_expr = _completed_screening_expr()
+    count_q = db.query(func.count(func.distinct(Screening.id)))
 
-    pending_reviews = db.query(Screening).filter(
-        or_(
-            Screening.review_status == "PENDING_REVIEW",
-            and_(
-                Screening.requires_manual_doctor_review == True,
-                Screening.review_status != "REVIEWED",
-                Screening.approval_status != "CLINICIAN_SIGNED_OFF"
-            )
-        )
-    ).count()
-
-    high_risk_cases = db.query(Screening).filter(
-        or_(
-            Screening.icdr_grade >= 3,
-            Screening.predicted_grade >= 3
-        )
-    ).count()
-
-    completed_reviews = db.query(Screening).filter(
-        or_(
-            Screening.review_status.in_(["REVIEWED", "URGENT_FOLLOWUP"]),
-            Screening.approval_status == "CLINICIAN_SIGNED_OFF",
-            Screening.status == "Doctor Verified"
-        )
-    ).count()
+    total_screenings = count_q.scalar() or 0
+    completed_reviews = count_q.filter(completed_expr).scalar() or 0
+    pending_reviews = count_q.filter(not_(completed_expr)).scalar() or 0
+    high_risk_cases = count_q.filter(_high_risk_screening_expr()).scalar() or 0
 
     return DoctorStatsResponse(
         pending_reviews=pending_reviews,
@@ -91,38 +90,19 @@ def get_doctor_review_queue(
 ):
     """
     Returns list of screening cases for clinician review.
-    Sorted by urgency (pending review & high-risk first, then newest first).
+    Uses the exact same mutually exclusive status predicates as /stats.
     """
+    completed_expr = _completed_screening_expr()
     query = db.query(Screening).join(Patient, Screening.patient_id == Patient.id, isouter=True)
 
     if status_filter:
         normalized_status = status_filter.upper()
         if normalized_status == "PENDING_REVIEW":
-            query = query.filter(
-                or_(
-                    Screening.review_status == "PENDING_REVIEW",
-                    and_(
-                        Screening.requires_manual_doctor_review == True,
-                        Screening.review_status != "REVIEWED",
-                        Screening.approval_status != "CLINICIAN_SIGNED_OFF"
-                    )
-                )
-            )
+            query = query.filter(not_(completed_expr))
         elif normalized_status == "HIGH_RISK":
-            query = query.filter(
-                or_(
-                    Screening.icdr_grade >= 3,
-                    Screening.predicted_grade >= 3
-                )
-            )
+            query = query.filter(_high_risk_screening_expr())
         elif normalized_status == "REVIEWED":
-            query = query.filter(
-                or_(
-                    Screening.review_status.in_(["REVIEWED", "URGENT_FOLLOWUP"]),
-                    Screening.approval_status == "CLINICIAN_SIGNED_OFF",
-                    Screening.status == "Doctor Verified"
-                )
-            )
+            query = query.filter(completed_expr)
 
     if icdr_grade is not None:
         query = query.filter(
@@ -144,10 +124,10 @@ def get_doctor_review_queue(
             )
         )
 
-    # Sort: pending / urgent reviews top priority, followed by creation date desc
+    # Sort: pending cases first, then higher ICDR severity, then newest first
     screenings = query.order_by(
-        desc(case((Screening.review_status == "PENDING_REVIEW", 1), else_=0)),
-        desc(Screening.icdr_grade),
+        desc(case((not_(completed_expr), 1), else_=0)),
+        desc(func.coalesce(Screening.icdr_grade, Screening.predicted_grade, 0)),
         desc(Screening.created_at)
     ).limit(limit).all()
 
@@ -156,7 +136,7 @@ def get_doctor_review_queue(
         p = s.patient
         doctor = s.doctor_review
         rec_id = s.record_id or str(s.id)
-        pat_name = (p.name or p.full_name) if p else "Anonymous Patient"
+        pat_name = (p.name or p.full_name) if p else "Unnamed Patient"
 
         grade_val = s.icdr_grade if s.icdr_grade is not None else (s.predicted_grade if s.predicted_grade is not None else 0)
         stage_str = s.stage_label or s.grade_name or "No DR"
@@ -175,6 +155,20 @@ def get_doctor_review_queue(
         elif doctor:
             doc_name = doctor.doctor_name
 
+        is_row_completed = (
+            (s.approval_status or "") == "CLINICIAN_SIGNED_OFF"
+            or (s.status or "") == "Doctor Verified"
+            or (
+                (s.review_status or "") in ("REVIEWED", "URGENT_FOLLOWUP")
+                and (s.approval_status or "") != "RETAKE_REQUESTED"
+            )
+        )
+        effective_review_status = (
+            s.review_status
+            if (is_row_completed and s.review_status in ("REVIEWED", "URGENT_FOLLOWUP"))
+            else ("REVIEWED" if is_row_completed else "PENDING_REVIEW")
+        )
+
         items.append(DoctorQueueItem(
             id=rec_id,
             record_id=rec_id,
@@ -185,7 +179,7 @@ def get_doctor_review_queue(
                 gender=p.gender if p else None,
                 phone=s.patient_phone,
                 email=s.patient_email,
-                diabetes_history=p.diabetes_history if p else "Type 2 Diabetes",
+                diabetes_history=(p.diabetes_history if p and p.diabetes_history else "Not specified"),
                 symptoms=p.symptoms if p else None
             ),
             patient_name=pat_name,
@@ -203,7 +197,7 @@ def get_doctor_review_queue(
             raw_image_url=raw_url,
             heatmap_image_url=heatmap_url,
             review_requested=bool(s.review_requested),
-            review_status=s.review_status or "NOT_REQUESTED",
+            review_status=effective_review_status,
             doctor_suggestion=s.doctor_suggestion or (doctor.clinical_notes if doctor else None),
             doctor_contact_info=s.doctor_contact_info,
             reviewed_at=s.reviewed_at.isoformat() if s.reviewed_at else (doctor.reviewed_at.isoformat() if doctor and doctor.reviewed_at else None),
@@ -255,12 +249,15 @@ def submit_doctor_portal_review(
     # Update screening fields
     screening.doctor_suggestion = payload.doctor_suggestion
     screening.review_status = payload.review_status
-    if payload.doctor_contact_info:
-        screening.doctor_contact_info = payload.doctor_contact_info
+    screening.doctor_contact_info = (payload.doctor_contact_info or "").strip() or None
     screening.reviewed_by_doctor_id = current_user.id
     screening.reviewed_at = now_utc
-    screening.approval_status = "CLINICIAN_SIGNED_OFF"
-    screening.status = "Doctor Verified"
+    if payload.review_status == "PENDING_REVIEW":
+        screening.approval_status = "RETAKE_REQUESTED"
+        screening.status = "Retake Requested"
+    else:
+        screening.approval_status = "CLINICIAN_SIGNED_OFF"
+        screening.status = "Doctor Verified"
     screening.clinician_notes = payload.doctor_suggestion
     screening.doctor_notes = payload.doctor_suggestion
     screening.requires_manual_doctor_review = False
@@ -382,12 +379,14 @@ def delete_doctor_device(
 @router.post("/device-capture", summary="Direct Machine & Live Camera Retinal Capture")
 def capture_device_screening(
     file: UploadFile = File(..., description="Fundus camera photo or live camera frame"),
-    patient_name: str = Form("Walk-in Patient"),
+    patient_name: str = Form("Patient"),
     patient_age: Optional[int] = Form(50),
     patient_gender: Optional[str] = Form("Other"),
     eye_side: str = Form("Right Eye (OD)"),
-    diabetes_history: str = Form("Type 2 Diabetes"),
+    diabetes_history: str = Form("Not specified"),
     symptoms: Optional[str] = Form(None),
+    patient_phone: Optional[str] = Form(None),
+    patient_email: Optional[str] = Form(None),
     device_id: Optional[int] = Form(None),
     x_device_key: Optional[str] = Header(None, alias="X-Device-Key"),
     current_user: Optional[User] = Depends(get_optional_current_user),
@@ -449,7 +448,9 @@ def capture_device_screening(
             eye_side=eye_side,
             diabetes_history=diabetes_history,
             symptoms=symptoms,
-            uploaded_by_id=target_doctor_id
+            uploaded_by_id=target_doctor_id,
+            patient_phone=patient_phone,
+            patient_email=patient_email
         )
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

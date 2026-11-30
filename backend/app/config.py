@@ -1,8 +1,13 @@
 import os
 from pathlib import Path
+from dotenv import load_dotenv
 
 # Base directories
 BASE_DIR = Path(__file__).resolve().parent.parent
+for _env_candidate in (BASE_DIR.parent / ".env", BASE_DIR / ".env"):
+    if _env_candidate.exists():
+        load_dotenv(dotenv_path=_env_candidate, override=False)
+
 UPLOAD_DIR = BASE_DIR / "uploads"
 REPORT_DIR = BASE_DIR / "reports"
 DATA_DIR = BASE_DIR / "data"
@@ -27,7 +32,13 @@ IQA_MIN_CONTRAST = 18.0           # Minimum standard deviation of intensity
 # Model & Provenance configuration
 MODEL_BACKBONE = "EfficientNet-B0"
 MODEL_WEIGHTS_PATH = DATA_DIR / "weights" / "efficientnet_b0_aptos.pth"
-DEVICE = "cpu"  # Portable across low-cost clinic workstations
+DEVICE = os.environ.get("DEVICE") or "cpu"  # Portable across low-cost clinic workstations
+
+# AWS S3 Model Storage Configuration
+S3_BUCKET_NAME = os.environ.get("S3_BUCKET_NAME") or os.environ.get("AWS_S3_BUCKET") or "netra-x"
+AWS_S3_BUCKET = S3_BUCKET_NAME
+AWS_REGION = os.environ.get("AWS_REGION") or "ap-southeast-2"
+S3_MODEL_KEY = os.environ.get("S3_MODEL_KEY") or "best_model.pth"
 
 # Triage & ICDR severity levels
 ICDR_CLASSES = {
