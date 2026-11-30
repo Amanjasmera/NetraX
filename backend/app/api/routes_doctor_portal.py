@@ -13,7 +13,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status, UploadFile, File, Form, Header
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, and_, desc, cast, String as SqlString
+from sqlalchemy import or_, and_, desc, case, cast, String as SqlString
 
 from app.database import get_db
 from app.models import Screening, Patient, DoctorReview, User, ClinicDevice
@@ -146,7 +146,7 @@ def get_doctor_review_queue(
 
     # Sort: pending / urgent reviews top priority, followed by creation date desc
     screenings = query.order_by(
-        desc(Screening.review_status == "PENDING_REVIEW"),
+        desc(case((Screening.review_status == "PENDING_REVIEW", 1), else_=0)),
         desc(Screening.icdr_grade),
         desc(Screening.created_at)
     ).limit(limit).all()

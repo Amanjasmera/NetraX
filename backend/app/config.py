@@ -14,8 +14,8 @@ REPORT_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 EXPORT_DIR.mkdir(parents=True, exist_ok=True)
 
-# Database
-DATABASE_URL = f"sqlite:///{DATA_DIR / 'retinavision.db'}"
+# Database (resolved dynamically in app.database from DATABASE_URL or SQLite fallback)
+DATABASE_URL = os.environ.get("DATABASE_URL") or f"sqlite:///{DATA_DIR / 'retinal_screening.db'}"
 
 # Preprocessing & Image Quality Thresholds
 IMAGE_SIZE = (512, 512)

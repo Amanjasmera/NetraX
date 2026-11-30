@@ -35,7 +35,15 @@ backend/uploads/*_mask.png
 backend/reports/*
 !backend/reports/.gitkeep
 
-# Large Model Weights (>50MB resnet50 backup)
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+!backend/.env.example
+
+# Large Model Weights
+*.pth
+*.pt
 backend/data/weights/resnet50_dr.pth
 
 # OS / IDE

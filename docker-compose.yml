@@ -1,0 +1,43 @@
+version: '3.8'
+
+services:
+  # =========================================================================
+  # PostgreSQL Real Database Container for NETRA X Retinal Screening System
+  # =========================================================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: netra_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: retinal_screening_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d retinal_screening_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Optional: pgAdmin 4 Web GUI to visually inspect tables & data
+  # Access at http://localhost:5050 (Email: admin@netrax.com / Pass: admin)
+  # =========================================================================
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: netra_pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@netrax.com
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+
+volumes:
+  postgres_data:
+    driver: local

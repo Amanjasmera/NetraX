@@ -2,7 +2,9 @@ from pathlib import Path
 import torch
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
+from sqlalchemy import text
 from app.config import UPLOAD_DIR, MODEL_BACKBONE, MODEL_WEIGHTS_PATH, DEVICE
+from app.database import engine
 
 router = APIRouter(tags=["System & Health"])
 
@@ -26,10 +28,22 @@ def health_check():
 
     device_name = "cuda" if torch.cuda.is_available() else "cpu"
 
+    db_connected = False
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            db_connected = True
+    except Exception:
+        db_connected = False
+
     return {
         "status": "healthy",
         "service": "RetinaVision-AI Diagnostic Backend",
         "version": "1.0.0",
+        "database": {
+            "dialect": engine.dialect.name,
+            "connected": db_connected
+        },
         "pytorch": {
             "installed": True,
             "version": torch.__version__,

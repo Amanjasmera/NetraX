@@ -1,52 +1,94 @@
+import logging
 import os
+import time
 from pathlib import Path
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-# Load environment variables from .env file
-# Check root directory first, then current backend directory
-root_dir = Path(__file__).resolve().parent.parent.parent
-env_candidates = [root_dir / ".env", Path(__file__).resolve().parent.parent / ".env"]
-for env_file in env_candidates:
-    if env_file.exists():
-        load_dotenv(dotenv_path=env_file)
-        break
-else:
-    load_dotenv()
+logger = logging.getLogger("netrax.database")
 
-# Read DATABASE_URL from environment (PostgreSQL production URL)
-raw_db_url = os.environ.get("DATABASE_URL")
 
-if raw_db_url:
-    # Render and Heroku use postgres://, SQLAlchemy 1.4+ / 2.0 requires postgresql://
-    if raw_db_url.startswith("postgres://"):
-        DATABASE_URL = raw_db_url.replace("postgres://", "postgresql://", 1)
-    else:
-        DATABASE_URL = raw_db_url
-else:
-    # Reliable local fallback to SQLite if PostgreSQL is not configured
+def _load_environment() -> None:
+    """Load environment variables from .env files without overriding explicit env vars."""
+    backend_dir = Path(__file__).resolve().parent.parent
+    root_dir = backend_dir.parent
+    for env_file in (root_dir / ".env", backend_dir / ".env"):
+        if env_file.exists():
+            load_dotenv(dotenv_path=env_file, override=False)
+    load_dotenv(override=False)
+
+
+def resolve_database_url() -> str:
+    """
+    Resolve DATABASE_URL from environment/.env with a safe local SQLite fallback.
+    Normalizes legacy 'postgres://' scheme to 'postgresql://' for SQLAlchemy 2.0.
+    """
+    _load_environment()
+    raw_db_url = (os.environ.get("DATABASE_URL") or "").strip().strip("'\"")
+
+    if raw_db_url:
+        if raw_db_url.startswith("postgres://"):
+            return raw_db_url.replace("postgres://", "postgresql://", 1)
+        return raw_db_url
+
     data_dir = Path(__file__).resolve().parent.parent / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
-    DATABASE_URL = f"sqlite:///{data_dir / 'retinal_screening.db'}"
+    return f"sqlite:///{data_dir / 'retinal_screening.db'}"
 
-# Configure production engine with connection pooling
-if DATABASE_URL.startswith("sqlite"):
-    engine = create_engine(
-        DATABASE_URL,
-        connect_args={"check_same_thread": False}
-    )
-else:
-    # Production PostgreSQL connection with connection pooling & ping verification
-    engine = create_engine(
-        DATABASE_URL,
+
+def create_configured_engine(database_url: str):
+    """Create a SQLAlchemy engine with SQLite thread-safety or PostgreSQL connection pooling."""
+    if database_url.startswith("sqlite"):
+        return create_engine(
+            database_url,
+            connect_args={"check_same_thread": False},
+        )
+
+    return create_engine(
+        database_url,
         pool_pre_ping=True,
-        pool_size=10,
-        max_overflow=20
+        pool_size=int(os.environ.get("DB_POOL_SIZE", "10")),
+        max_overflow=int(os.environ.get("DB_MAX_OVERFLOW", "20")),
+        pool_recycle=int(os.environ.get("DB_POOL_RECYCLE", "1800")),
+        pool_timeout=int(os.environ.get("DB_POOL_TIMEOUT", "30")),
     )
+
+
+DATABASE_URL = resolve_database_url()
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
+engine = create_configured_engine(DATABASE_URL)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+
+def verify_db_connection(retries: int = 5, delay_seconds: float = 1.5) -> bool:
+    """
+    Verifies database connectivity on startup with brief retries so services
+    starting alongside PostgreSQL on boot connect cleanly without manual intervention.
+    """
+    last_error = None
+    attempts = 1 if IS_SQLITE else max(1, retries)
+    for attempt in range(1, attempts + 1):
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            return True
+        except Exception as exc:
+            last_error = exc
+            if attempt < attempts:
+                logger.warning(
+                    "Database connection attempt %s/%s failed (%s); retrying in %.1fs...",
+                    attempt,
+                    attempts,
+                    exc,
+                    delay_seconds,
+                )
+                time.sleep(delay_seconds)
+    logger.error("Unable to connect to database (%s): %s", engine.dialect.name, last_error)
+    raise last_error
+
 
 def get_db():
     """
@@ -59,12 +101,88 @@ def get_db():
     finally:
         db.close()
 
+
+def _ensure_postgres_columns_and_views() -> None:
+    """Idempotently ensures backward-compatible columns and views on PostgreSQL."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+
+    with engine.begin() as conn:
+        if "screenings" in tables:
+            screenings_cols = {col["name"] for col in inspector.get_columns("screenings")}
+            pg_screenings_additions = {
+                "record_id": "VARCHAR(64)",
+                "approval_status": "VARCHAR(50) DEFAULT 'AUTO_APPROVED'",
+                "clinician_notes": "TEXT",
+                "raw_image_url": "VARCHAR(500)",
+                "heatmap_image_url": "VARCHAR(500)",
+                "uploaded_by_id": "INTEGER",
+                "reviewed_by_doctor_id": "INTEGER",
+                "device_id": "INTEGER",
+                "patient_phone": "VARCHAR(30)",
+                "patient_email": "VARCHAR(120)",
+                "review_requested": "BOOLEAN DEFAULT FALSE",
+                "review_status": "VARCHAR(50) DEFAULT 'NOT_REQUESTED'",
+                "doctor_suggestion": "TEXT",
+                "doctor_contact_info": "VARCHAR(120)",
+                "reviewed_at": "TIMESTAMPTZ",
+                "doctor_final_grade": "INTEGER",
+                "ai_overridden": "BOOLEAN DEFAULT FALSE",
+            }
+            for col_name, col_type in pg_screenings_additions.items():
+                if col_name not in screenings_cols:
+                    conn.execute(text(f"ALTER TABLE screenings ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+
+        if "patients" in tables:
+            patient_cols = {col["name"] for col in inspector.get_columns("patients")}
+            if "symptoms" not in patient_cols:
+                conn.execute(text("ALTER TABLE patients ADD COLUMN IF NOT EXISTS symptoms TEXT"))
+            if "name" not in patient_cols and "full_name" in patient_cols:
+                conn.execute(text("ALTER TABLE patients ADD COLUMN IF NOT EXISTS name VARCHAR(120)"))
+
+        if "users" in tables:
+            user_cols = {col["name"] for col in inspector.get_columns("users")}
+            if "license_id" not in user_cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS license_id VARCHAR(60)"))
+
+        conn.execute(text("""
+            CREATE OR REPLACE VIEW screening_records AS
+            SELECT
+                s.record_id AS id,
+                COALESCE(p.name, p.full_name) AS patient_name,
+                p.age,
+                p.gender,
+                COALESCE(s.icdr_grade, s.predicted_grade) AS dr_grade,
+                COALESCE(s.model_confidence, s.confidence) AS confidence,
+                s.status,
+                COALESCE(s.clinician_notes, s.doctor_notes) AS doctor_notes
+            FROM screenings s
+            LEFT JOIN patients p ON s.patient_id = p.id;
+        """))
+
+        conn.execute(text("""
+            CREATE OR REPLACE VIEW users_view AS
+            SELECT
+                id,
+                full_name AS name,
+                email,
+                hashed_password AS password_hash,
+                role,
+                is_verified
+            FROM users;
+        """))
+
+
 def init_db():
     """
-    Auto-creates all database tables on application startup
-    and safely handles dialect-specific migrations and compatibility views.
+    Verifies DB connectivity, auto-creates all database tables (users, patients,
+    screenings, lesions, doctor_reviews, active_learning_logs, predictions,
+    audit_logs, clinic_devices) on startup if missing, applies dialect-safe
+    compatibility checks, and seeds default user/doctor accounts.
     """
-    import app.models  # Ensures all ORM models are registered
+    import app.models  # Ensures all ORM models are registered on Base.metadata
+
+    verify_db_connection()
 
     # On SQLite local development, ensure users.id is an INTEGER AUTOINCREMENT PK
     if engine.dialect.name == "sqlite":
@@ -85,8 +203,8 @@ def init_db():
 
     # SQLite/PostgreSQL safe column checks and compatibility views
     try:
-        with engine.connect() as conn:
-            if engine.dialect.name == "sqlite":
+        if engine.dialect.name == "sqlite":
+            with engine.connect() as conn:
                 res = conn.execute(text("PRAGMA table_info(screenings)"))
                 screenings_cols = {row[1] for row in res.fetchall()}
                 if "record_id" not in screenings_cols:
@@ -164,5 +282,18 @@ def init_db():
                     FROM users;
                 """))
                 conn.commit()
+        elif engine.dialect.name == "postgresql":
+            _ensure_postgres_columns_and_views()
     except Exception as e:
         print(f"Notice: database initialization / view setup: {e}")
+
+    # Seed default user and doctor accounts automatically on fresh DB startup
+    try:
+        from app.core.auth import seed_default_users
+        db = SessionLocal()
+        try:
+            seed_default_users(db)
+        finally:
+            db.close()
+    except Exception as e:
+        print(f"Notice: default user seeding skipped: {e}")

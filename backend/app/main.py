@@ -6,6 +6,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -19,13 +20,22 @@ from app.api.routes_health import router as health_router
 from app.api.routes_auth import router as auth_router
 from app.routers.reviews import router as reviews_router
 
-# Initialize SQLite database tables
+# Ensure database tables are initialized even if imported without lifespan (e.g., unit tests)
 init_db()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Automatically verifies database connection and initializes tables/default roles on startup."""
+    init_db()
+    yield
+
 
 app = FastAPI(
     title="RetinaVision-AI Diagnostic API",
     description="Automated AI-assisted Retinal Microvasculature Screening & Decision Support System (ICDR 5-Grade Standard)",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan
 )
 
 # CORS configuration for React frontend
