@@ -1,4 +1,3 @@
-import os
 import sys
 from pathlib import Path
 
@@ -39,27 +38,11 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS configuration for React frontend (explicit dev origins + optional EC2/env overrides)
-DEFAULT_CORS_ORIGINS = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://localhost:8000",
-    "http://127.0.0.1:8000",
-]
-extra_cors_origins = [
-    origin.strip()
-    for origin in os.environ.get("CORS_ORIGINS", "").split(",")
-    if origin.strip()
-]
-ALLOWED_CORS_ORIGINS = list(dict.fromkeys(DEFAULT_CORS_ORIGINS + extra_cors_origins))
-
+# CORS configuration for cross-origin frontend deployments (AWS S3, Render, local dev)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_CORS_ORIGINS,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?$",
-    allow_credentials=True,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )

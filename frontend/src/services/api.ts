@@ -18,7 +18,7 @@ import {
 const rawEnvUrl = (import.meta.env.VITE_API_URL || '').trim();
 const cleanEnvUrl = rawEnvUrl && rawEnvUrl !== 'undefined' && rawEnvUrl !== 'null' ? rawEnvUrl : '';
 export const BACKEND_URL = (
-  cleanEnvUrl || (import.meta.env.DEV ? 'http://127.0.0.1:8000' : '')
+  cleanEnvUrl || 'https://ai-manthan-ps14.onrender.com'
 ).replace(/\/$/, '');
 export const API_BASE = BACKEND_URL ? `${BACKEND_URL}/api/v1` : '/api/v1';
 
