@@ -60,7 +60,10 @@ def test_postgresql_engine_pooling_configuration(monkeypatch):
 
     assert len(captured_calls) == 1
     url, kwargs = captured_calls[0]
-    assert url == "postgresql://netrax_user:netrax_pass@127.0.0.1:5432/netrax_db"
+    assert url in {
+        "postgresql://netrax_user:netrax_pass@127.0.0.1:5432/netrax_db",
+        "postgresql+psycopg2://netrax_user:netrax_pass@127.0.0.1:5432/netrax_db",
+    }
     assert kwargs["pool_pre_ping"] is True
     assert kwargs["pool_size"] == 12
     assert kwargs["max_overflow"] == 24

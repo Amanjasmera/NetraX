@@ -19,10 +19,27 @@ def _load_environment() -> None:
     load_dotenv(override=False)
 
 
+def _normalize_postgres_driver(database_url: str) -> str:
+    """Ensure postgresql:// uses psycopg2 when psycopg2 is installed and psycopg v3 is not."""
+    if database_url.startswith("postgres://"):
+        database_url = database_url.replace("postgres://", "postgresql://", 1)
+    if database_url.startswith("postgresql://"):
+        try:
+            import psycopg  # noqa: F401
+        except ImportError:
+            try:
+                import psycopg2  # noqa: F401
+                return database_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+            except ImportError:
+                pass
+    return database_url
+
+
 def resolve_database_url() -> str:
     """
-    Resolve DATABASE_URL from environment/.env with a safe local SQLite fallback.
-    Normalizes legacy 'postgres://' scheme to 'postgresql://' for SQLAlchemy 2.0.
+    Resolve DATABASE_URL from environment/.env with a safe local SQLite fallback
+    only when DATABASE_URL is unset/empty. Normalizes legacy 'postgres://' scheme
+    to 'postgresql://' for SQLAlchemy 2.0+.
     """
     _load_environment()
     raw_db_url = (os.environ.get("DATABASE_URL") or "").strip().strip("'\"")
@@ -45,8 +62,9 @@ def create_configured_engine(database_url: str):
             connect_args={"check_same_thread": False},
         )
 
+    effective_url = _normalize_postgres_driver(database_url)
     return create_engine(
-        database_url,
+        effective_url,
         pool_pre_ping=True,
         pool_size=int(os.environ.get("DB_POOL_SIZE", "10")),
         max_overflow=int(os.environ.get("DB_MAX_OVERFLOW", "20")),
