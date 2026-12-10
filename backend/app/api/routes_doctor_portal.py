@@ -49,7 +49,7 @@ def _derive_priority_level(screening: Screening, visit: Optional[Visit], scan: O
         if scan is not None
         else (screening.icdr_grade if screening.icdr_grade is not None else (screening.predicted_grade or 0))
     )
-    uncertain = bool(scan.is_uncertain) if scan is not None else bool(screening.requires_manual_doctor_review)
+    uncertain = bool(scan.is_uncertain or scan.needs_doctor_review) if scan is not None else bool(screening.requires_manual_doctor_review)
     if grade_val >= 3:
         return "high"
     if uncertain:
@@ -158,27 +158,30 @@ def get_doctor_review_queue(
             )
         )
 
-    # Sort strictly by priority_level (high=1 & uncertain=2 first, then moderate=3, normal=4),
-    # then pending cases first, higher ICDR severity, and newest first
-    effective_priority_expr = func.coalesce(
-        Visit.priority_level,
-        case(
-            (func.coalesce(Screening.icdr_grade, Screening.predicted_grade, 0) >= 3, "high"),
-            (Screening.requires_manual_doctor_review == True, "uncertain"),
-            (func.coalesce(Screening.icdr_grade, Screening.predicted_grade, 0) == 2, "moderate"),
-            else_="normal",
-        ),
+    # Sort strictly by clinical urgency & review state:
+    # 1. Pending High Risk (Grade 3-4)
+    # 2. Pending Low Confidence / Uncertain (needs_doctor_review)
+    # 3. Pending Routine (Grade 0-2)
+    # 4. Verified / Completed cases
+    is_uncertain_expr = or_(
+        func.coalesce(Screening.requires_manual_doctor_review, False) == True,
+        func.coalesce(RetinalScan.is_uncertain, False) == True,
+        func.coalesce(RetinalScan.needs_doctor_review, False) == True,
+        func.coalesce(Visit.priority_level, "") == "uncertain",
+    )
+    is_high_risk_expr = or_(
+        func.coalesce(Screening.icdr_grade, Screening.predicted_grade, 0) >= 3,
+        func.coalesce(Visit.priority_level, "") == "high",
     )
     priority_rank_expr = case(
-        (effective_priority_expr == "high", 1),
-        (effective_priority_expr == "uncertain", 2),
-        (effective_priority_expr == "moderate", 3),
+        (and_(not_(completed_expr), is_high_risk_expr), 1),
+        (and_(not_(completed_expr), is_uncertain_expr), 2),
+        (not_(completed_expr), 3),
         else_=4,
     )
 
     screenings = query.order_by(
         priority_rank_expr.asc(),
-        desc(case((not_(completed_expr), 1), else_=0)),
         desc(func.coalesce(Screening.icdr_grade, Screening.predicted_grade, 0)),
         desc(Screening.created_at)
     ).limit(limit).all()

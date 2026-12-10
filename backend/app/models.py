@@ -192,6 +192,8 @@ class Visit(Base):
     priority_level = Column(String(20), nullable=False, default="normal", index=True)
     status = Column(String(30), nullable=False, default="pending_review", index=True)
     next_followup_date = Column(Date, nullable=True)
+    reminder_called = Column(Boolean, nullable=False, default=False)
+    reminded_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow, index=True)
 
     # Relationships
@@ -582,6 +584,7 @@ class ClinicDevice(Base):
 # =====================================================================
 
 class PatientCreate(BaseModel):
+    patient_code: Optional[str] = None
     full_name: str
     age: int = Field(..., ge=0, le=125)
     gender: str
@@ -597,6 +600,7 @@ class PatientCreate(BaseModel):
 
 
 class PatientUpdate(BaseModel):
+    patient_code: Optional[str] = None
     full_name: Optional[str] = None
     age: Optional[int] = Field(None, ge=0, le=125)
     gender: Optional[str] = None
@@ -834,11 +838,32 @@ class VisitResponse(BaseModel):
     priority_level: str
     status: str
     next_followup_date: Optional[date] = None
+    reminder_called: bool = False
+    reminded_at: Optional[datetime] = None
     created_at: datetime
     scans: List[RetinalScanSummary] = []
 
     class Config:
         from_attributes = True
+
+
+class FollowUpItem(BaseModel):
+    visit_id: int
+    patient_id: int
+    patient_code: Optional[str] = None
+    full_name: str
+    phone: Optional[str] = None
+    last_verified_grade: Optional[int] = None
+    recommended_action: Optional[str] = None
+    next_followup_date: date
+    is_overdue: bool = False
+    reminder_called: bool = False
+    reminded_at: Optional[datetime] = None
+    visit_status: str
+
+
+class VisitReminderUpdatePayload(BaseModel):
+    reminder_called: Optional[bool] = None
 
 
 class ScanVerifyPayload(BaseModel):

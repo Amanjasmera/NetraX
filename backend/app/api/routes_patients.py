@@ -1,3 +1,4 @@
+from pathlib import Path
 import re
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -5,7 +6,7 @@ from sqlalchemy import desc, or_, func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Patient, Visit, PatientCreate, PatientUpdate, PatientResponse
+from app.models import Patient, Visit, RetinalScan, PatientCreate, PatientUpdate, PatientResponse
 
 router = APIRouter(prefix="/patients", tags=["Patients & Clinic Intake"])
 
@@ -58,6 +59,15 @@ def create_patient(payload: PatientCreate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Patient full_name is required.")
 
     clean_phone = payload.phone.strip() if payload.phone else None
+    custom_code = payload.patient_code.strip() if payload.patient_code else None
+    if custom_code:
+        existing_code = db.query(Patient).filter(Patient.patient_code == custom_code).first()
+        if existing_code:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Unique Patient ID '{custom_code}' is already registered.",
+            )
+
     history_parts = []
     if payload.diabetes_years is not None:
         history_parts.append(f"Diabetes {payload.diabetes_years:g} yrs")
@@ -67,7 +77,7 @@ def create_patient(payload: PatientCreate, db: Session = Depends(get_db)):
         history_parts.append(f"Prior Tx: {payload.prior_eye_treatment.strip()}")
     history_str = payload.diabetes_history or (" | ".join(history_parts) if history_parts else "Type 2 Diabetes")
 
-    patient = Patient(
+    patient_kwargs = dict(
         full_name=clean_name,
         age=payload.age,
         gender=payload.gender.strip(),
@@ -81,6 +91,10 @@ def create_patient(payload: PatientCreate, db: Session = Depends(get_db)):
         prior_eye_treatment=payload.prior_eye_treatment.strip() if payload.prior_eye_treatment else None,
         diabetes_history=history_str,
     )
+    if custom_code:
+        patient_kwargs["patient_code"] = custom_code
+
+    patient = Patient(**patient_kwargs)
     db.add(patient)
     db.commit()
     db.refresh(patient)
@@ -93,7 +107,7 @@ def create_patient(payload: PatientCreate, db: Session = Depends(get_db)):
     summary="Search Repeat Patients by Phone Number, Code, or Name"
 )
 def search_patients(
-    phone: Optional[str] = Query(None, description="Exact or partial phone search for repeat patients"),
+    phone: Optional[str] = Query(None, description="Exact or partial phone or patient_code search for repeat patients"),
     q: Optional[str] = Query(None, description="Search by name, phone, or patient_code"),
     limit: int = Query(25, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -104,9 +118,12 @@ def search_patients(
     if phone and phone.strip():
         raw_phone = phone.strip()
         digits = _normalize_phone_digits(raw_phone)
-        filters = [Patient.phone.ilike(f"%{raw_phone}%")]
+        filters = [
+            Patient.phone.ilike(f"%{raw_phone}%"),
+            Patient.patient_code.ilike(f"%{raw_phone}%"),
+            Patient.full_name.ilike(f"%{raw_phone}%"),
+        ]
         if digits and len(digits) >= 4:
-            # Also match stored formatted numbers by last 4-10 digits
             tail = digits[-10:] if len(digits) > 10 else digits
             filters.append(Patient.phone.ilike(f"%{tail}%"))
             filters.append(Patient.phone.ilike(f"%{digits[-4:]}%"))
@@ -125,7 +142,6 @@ def search_patients(
 
     patients = query.order_by(desc(Patient.created_at)).limit(limit).all()
 
-    # Exact digit match refinement if a full phone search was provided
     if phone and phone.strip():
         search_digits = _normalize_phone_digits(phone)
         if len(search_digits) >= 6:
@@ -138,6 +154,83 @@ def search_patients(
                 patients = exact
 
     return [_serialize_patient(p, db) for p in patients]
+
+
+@router.get(
+    "/search",
+    response_model=List[PatientResponse],
+    summary="Lookup Repeat Patients by Phone or Patient ID"
+)
+def search_patients_alias(
+    phone: Optional[str] = Query(None, description="Phone number or Unique Patient ID"),
+    q: Optional[str] = Query(None, description="Search by name, phone, or patient_code"),
+    limit: int = Query(25, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    return search_patients(phone=phone, q=q, limit=limit, db=db)
+
+
+@router.get(
+    "/{patient_id}/history",
+    summary="Retrieve Chronological Visit & Scan History for Repeat-Patient Comparison"
+)
+def get_patient_visit_history(patient_id: int, db: Session = Depends(get_db)):
+    patient = db.query(Patient).filter(Patient.id == patient_id).first()
+    if not patient:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Patient {patient_id} not found.")
+
+    visits = (
+        db.query(Visit)
+        .filter(Visit.patient_id == patient.id)
+        .order_by(desc(Visit.visit_date), desc(Visit.id))
+        .all()
+    )
+
+    visit_items = []
+    for v in visits:
+        scans_payload = []
+        for sc in sorted(v.retinal_scans or [], key=lambda s: (0 if s.eye_side == "OD" else 1, s.id)):
+            verified_grade = (
+                sc.doctor_override_grade
+                if sc.doctor_override_grade is not None
+                else (sc.predicted_grade if sc.predicted_grade is not None else sc.ai_icdr_grade)
+            )
+            scans_payload.append({
+                "scan_id": sc.id,
+                "visit_id": sc.visit_id,
+                "eye_side": sc.eye_side,
+                "original_image_url": f"/api/v1/files/{Path(sc.original_image_path).name}" if sc.original_image_path else None,
+                "gradcam_image_url": f"/api/v1/files/{Path(sc.gradcam_image_path).name}" if sc.gradcam_image_path else None,
+                "quality_status": sc.quality_status or ("PASS" if sc.image_quality_ok else "RETAKE_BLUR"),
+                "quality_score": float(sc.quality_score) if sc.quality_score is not None else 1.0,
+                "ai_icdr_grade": sc.ai_icdr_grade,
+                "predicted_grade": sc.predicted_grade,
+                "prediction_set": list(sc.prediction_set or []),
+                "uncertainty_score": float(sc.uncertainty_score or 0.0),
+                "needs_doctor_review": bool(sc.needs_doctor_review),
+                "doctor_override_grade": sc.doctor_override_grade,
+                "verified_grade": verified_grade,
+                "doctor_notes": sc.doctor_notes,
+                "recommended_action": sc.recommended_action,
+                "verified_at": sc.verified_at.isoformat() if sc.verified_at else None,
+            })
+
+        visit_items.append({
+            "visit_id": v.id,
+            "visit_date": v.visit_date.isoformat() if v.visit_date else None,
+            "status": v.status,
+            "priority_level": v.priority_level,
+            "next_followup_date": v.next_followup_date.isoformat() if v.next_followup_date else None,
+            "reminder_called": bool(v.reminder_called),
+            "reminded_at": v.reminded_at.isoformat() if v.reminded_at else None,
+            "scans": scans_payload,
+        })
+
+    return {
+        "patient": _serialize_patient(patient, db).model_dump(),
+        "visit_count": len(visit_items),
+        "visits": visit_items,
+    }
 
 
 @router.get(

@@ -1,9 +1,10 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import List, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
-from sqlalchemy.orm import Session
+from sqlalchemy import asc
+from sqlalchemy.orm import Session, joinedload
 
 from app.config import REPORT_DIR
 from app.core.auth import require_doctor
@@ -14,6 +15,8 @@ from app.ml.clinical_llm import parse_stored_clinical_summary
 from app.models import (
     ActiveLearningLog,
     DoctorReview,
+    FollowUpItem,
+    Patient,
     RetinalScan,
     RetinalScanCreate,
     RetinalScanResponse,
@@ -21,6 +24,7 @@ from app.models import (
     Screening,
     User,
     Visit,
+    VisitReminderUpdatePayload,
 )
 from app.services.active_learning import DEFAULT_DATASET_VERSION_TAG
 from app.services.screening_service import ScreeningService
@@ -342,4 +346,104 @@ def download_visit_pdf_report(visit_id: int, db: Session = Depends(get_db)):
         media_type="application/pdf",
         filename=pdf_filename,
     )
+
+
+@router.get(
+    "/followups",
+    response_model=List[FollowUpItem],
+    summary="List Scheduled Patient Follow-Ups for Reception Reminder Tracking"
+)
+def list_followups(
+    window: str = Query("all", pattern="^(all|3m|6m|overdue)$"),
+    db: Session = Depends(get_db),
+):
+    """Returns clinic visits with scheduled follow-up dates filtered by all | 3m | 6m | overdue."""
+    today = date.today()
+    query = (
+        db.query(Visit)
+        .options(joinedload(Visit.patient), joinedload(Visit.retinal_scans))
+        .filter(Visit.next_followup_date.isnot(None))
+    )
+
+    if window == "overdue":
+        query = query.filter(Visit.next_followup_date < today)
+    elif window == "3m":
+        query = query.filter(
+            Visit.next_followup_date >= today,
+            Visit.next_followup_date <= today + timedelta(days=92),
+        )
+    elif window == "6m":
+        query = query.filter(
+            Visit.next_followup_date >= today,
+            Visit.next_followup_date <= today + timedelta(days=183),
+        )
+
+    visits = query.order_by(asc(Visit.next_followup_date), asc(Visit.id)).all()
+    items: List[FollowUpItem] = []
+    for v in visits:
+        p: Optional[Patient] = v.patient
+        if not p:
+            continue
+        scans = list(v.retinal_scans or [])
+        verified_grades = [
+            (
+                sc.doctor_override_grade
+                if sc.doctor_override_grade is not None
+                else (sc.predicted_grade if sc.predicted_grade is not None else sc.ai_icdr_grade)
+            )
+            for sc in scans
+            if sc.quality_status == "PASS" or sc.doctor_override_grade is not None
+        ]
+        last_grade = max(verified_grades) if verified_grades else None
+        actions = [sc.recommended_action for sc in scans if sc.recommended_action]
+        rec_action = actions[-1] if actions else None
+
+        items.append(FollowUpItem(
+            visit_id=v.id,
+            patient_id=p.id,
+            patient_code=p.patient_code,
+            full_name=p.full_name,
+            phone=p.phone,
+            last_verified_grade=last_grade,
+            recommended_action=rec_action,
+            next_followup_date=v.next_followup_date,
+            is_overdue=bool(v.next_followup_date < today),
+            reminder_called=bool(v.reminder_called),
+            reminded_at=v.reminded_at,
+            visit_status=v.status,
+        ))
+    return items
+
+
+@router.patch(
+    "/visits/{visit_id}/reminder-status",
+    summary="Toggle or Update Called / Reminded Status for Follow-Up Visit"
+)
+def update_visit_reminder_status(
+    visit_id: int,
+    payload: Optional[VisitReminderUpdatePayload] = None,
+    db: Session = Depends(get_db),
+):
+    visit = db.query(Visit).filter(Visit.id == visit_id).first()
+    if not visit:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Visit {visit_id} not found.",
+        )
+
+    if payload is not None and payload.reminder_called is not None:
+        next_state = bool(payload.reminder_called)
+    else:
+        next_state = not bool(visit.reminder_called)
+
+    visit.reminder_called = next_state
+    visit.reminded_at = datetime.utcnow() if next_state else None
+    db.commit()
+    db.refresh(visit)
+    return {
+        "status": "success",
+        "visit_id": visit.id,
+        "reminder_called": bool(visit.reminder_called),
+        "reminded_at": visit.reminded_at.isoformat() if visit.reminded_at else None,
+    }
 

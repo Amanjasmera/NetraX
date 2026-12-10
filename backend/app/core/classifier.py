@@ -14,13 +14,24 @@ class ModelStatus:
     BASELINE_INITIALIZED_WEIGHTS = "BASELINE_INITIALIZED_WEIGHTS"
     MODEL_UNAVAILABLE = "MODEL_UNAVAILABLE"
 
+DINOV2_TIMM_NAME = "vit_large_patch14_dinov2.lvd142m"
+MAE_TIMM_NAME = "vit_large_patch16_224"
+
+
 class DRGrader(nn.Module):
     """
     Unified DR Grader architecture matching NETRA X checkpoints:
-    - EfficientNet-B0 (1280-d), EfficientNet-B3 (1536-d), or RETFound ViT-Large (1024-d)
+    - EfficientNet-B0 (1280-d), EfficientNet-B3 (1536-d), RETFound-MAE (1024-d, 16x16),
+      or RETFound-DINOv2 (1024-d, 14x14)
     - Head: Dropout(dropout) -> Linear(feature_dim, 256) -> ReLU() -> Dropout(dropout/2) -> Linear(256, 5)
     """
-    def __init__(self, model_name: str = "efficientnet_b0", dropout: float = 0.3, dynamic_img_size: bool = False):
+    def __init__(
+        self,
+        model_name: str = "efficientnet_b0",
+        dropout: float = 0.3,
+        dynamic_img_size: bool = False,
+        img_size: int = 224,
+    ):
         super().__init__()
         import timm
         create_kwargs: Dict[str, Any] = {
@@ -28,8 +39,10 @@ class DRGrader(nn.Module):
             "num_classes": 0,
             "global_pool": "avg",
         }
-        if dynamic_img_size and "vit" in model_name.lower():
-            create_kwargs["dynamic_img_size"] = True
+        if "vit" in model_name.lower():
+            create_kwargs["img_size"] = int(img_size)
+            if dynamic_img_size:
+                create_kwargs["dynamic_img_size"] = True
 
         self.model_name = model_name
         self.backbone = timm.create_model(model_name, **create_kwargs)
@@ -48,39 +61,64 @@ class DRGrader(nn.Module):
         return self.classifier(features)
 
 
-def _infer_backbone_from_state(state: Dict[str, Any], hint: Optional[str] = None) -> Tuple[str, int]:
-    """Infers timm backbone name and expected input size from checkpoint metadata or weight shapes."""
+def _infer_backbone_from_state(
+    state: Dict[str, Any],
+    hint: Optional[str] = None,
+    img_size_hint: Optional[int] = None,
+) -> Tuple[str, str, int]:
+    """
+    Infers `(architecture_label, timm_model_name, input_size)` from checkpoint metadata,
+    patch embedding kernel size (14x14 DINOv2 vs 16x16 MAE), or classifier head input dim.
+    """
+    proj_w = state.get("backbone.patch_embed.proj.weight")
+    has_dinov2_ls = any(".ls1.gamma" in k for k in state.keys())
+
     if hint:
         h = str(hint).lower()
+        if "dinov2" in h or "patch14" in h:
+            return "retfound_dinov2", DINOV2_TIMM_NAME, int(img_size_hint or 224)
+        if "mae" in h or "patch16" in h:
+            return "retfound_mae", MAE_TIMM_NAME, int(img_size_hint or 224)
         if "retfound" in h or "vit_large" in h:
-            return "vit_large_patch16_224", 224
+            if (isinstance(proj_w, torch.Tensor) and proj_w.ndim == 4 and tuple(proj_w.shape[2:]) == (14, 14)) or has_dinov2_ls:
+                return "retfound_dinov2", DINOV2_TIMM_NAME, int(img_size_hint or 224)
+            return "retfound_mae", MAE_TIMM_NAME, int(img_size_hint or 224)
         if "efficientnet_b3" in h:
-            return "efficientnet_b3", 224
+            return "efficientnet_b3", "efficientnet_b3", int(img_size_hint or 300)
         if "efficientnet_b0" in h:
-            return "efficientnet_b0", 160
+            return "efficientnet_b0", "efficientnet_b0", int(img_size_hint or 160)
 
-    if "backbone.patch_embed.proj.weight" in state:
-        return "vit_large_patch16_224", 224
+    if isinstance(proj_w, torch.Tensor) and proj_w.ndim == 4:
+        patch_hw = (int(proj_w.shape[2]), int(proj_w.shape[3]))
+        if patch_hw == (14, 14):
+            return "retfound_dinov2", DINOV2_TIMM_NAME, int(img_size_hint or 224)
+        if patch_hw == (16, 16):
+            return "retfound_mae", MAE_TIMM_NAME, int(img_size_hint or 224)
+
+    if has_dinov2_ls:
+        return "retfound_dinov2", DINOV2_TIMM_NAME, int(img_size_hint or 224)
 
     head_w = state.get("classifier.1.weight")
     if isinstance(head_w, torch.Tensor) and head_w.ndim == 2:
         in_features = int(head_w.shape[1])
         if in_features == 1536:
-            return "efficientnet_b3", 224
+            return "efficientnet_b3", "efficientnet_b3", int(img_size_hint or 300)
         if in_features == 1024:
-            return "vit_large_patch16_224", 224
-    return "efficientnet_b0", 160
+            return "retfound_mae", MAE_TIMM_NAME, int(img_size_hint or 224)
+
+    return "efficientnet_b0", "efficientnet_b0", int(img_size_hint or 160)
 
 
 class DiabeticRetinopathyClassifier:
     """
     Clinical DR Classifier wrapping trained PyTorch checkpoints (EfficientNet-B0,
-    EfficientNet-B3, or RETFound ViT-Large), calibrated temperature scaling, and entropy calculation.
+    EfficientNet-B3, RETFound-MAE, or RETFound-DINOv2), temperature scaling, and entropy calculation.
     """
 
     def __init__(self, weights_path: Optional[str] = None):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model: Optional[DRGrader] = None
+        self.architecture: str = "efficientnet_b0"
         self.backbone_name: str = "efficientnet_b0"
         self.input_size: int = 160
         self.temperature: float = 1.0
@@ -115,10 +153,12 @@ class DiabeticRetinopathyClassifier:
                 raw = torch.load(str(self.weights_path), map_location=self.device)
 
             meta_backbone = None
+            meta_img_size = None
             meta_temp = None
-            if isinstance(raw, dict) and any(k in raw for k in ("state_dict", "model_state_dict", "model")):
-                state = raw.get("state_dict") or raw.get("model_state_dict") or raw.get("model")
-                meta_backbone = raw.get("backbone") or raw.get("model_name")
+            if isinstance(raw, dict) and any(k in raw for k in ("state_dict", "model_state_dict", "model", "teacher")):
+                state = raw.get("state_dict") or raw.get("model_state_dict") or raw.get("model") or raw.get("teacher")
+                meta_backbone = raw.get("architecture") or raw.get("backbone") or raw.get("model_name")
+                meta_img_size = raw.get("img_size")
                 meta_temp = raw.get("temperature")
             else:
                 state = raw
@@ -129,12 +169,18 @@ class DiabeticRetinopathyClassifier:
                     for k, v in state.items()
                 }
 
-            inferred_name, inferred_size = _infer_backbone_from_state(state, hint=meta_backbone)
-            self.backbone_name = inferred_name
+            inferred_arch, inferred_timm, inferred_size = _infer_backbone_from_state(
+                state,
+                hint=meta_backbone,
+                img_size_hint=meta_img_size,
+            )
+            self.architecture = inferred_arch
+            self.backbone_name = inferred_timm
             self.input_size = inferred_size
             self.model = DRGrader(
-                model_name=inferred_name,
-                dynamic_img_size=("vit" in inferred_name.lower()),
+                model_name=inferred_timm,
+                dynamic_img_size=("vit" in inferred_timm.lower()),
+                img_size=inferred_size,
             )
             self.model.load_state_dict(state)
             self.model.to(self.device)
@@ -172,7 +218,7 @@ class DiabeticRetinopathyClassifier:
         if self.model is not None and self.model_status == ModelStatus.VERIFIED_TRAINED_CHECKPOINT:
             import cv2
             img_in = image_rgb_160
-            if "vit" in self.backbone_name.lower() and (img_in.shape[0] != self.input_size or img_in.shape[1] != self.input_size):
+            if img_in.shape[0] != self.input_size or img_in.shape[1] != self.input_size:
                 img_in = cv2.resize(img_in, (self.input_size, self.input_size), interpolation=cv2.INTER_LINEAR)
 
             # 1. Normalize with ImageNet parameters (exact transform from upstream predict.py)
@@ -209,7 +255,8 @@ class DiabeticRetinopathyClassifier:
                 "inference_time_ms": elapsed_ms,
                 "temperature": round(self.temperature, 4),
                 "model_status": self.model_status,
-                "model_provenance": "EfficientNet-B0 (APTOS 2019 Trained Checkpoint, n=2929 train / n=733 val)",
+                "architecture": self.architecture,
+                "model_provenance": f"{self.architecture} ({self.backbone_name} @ {self.input_size}px)",
                 "is_verified_checkpoint": True,
                 "device_used": str(self.device)
             }

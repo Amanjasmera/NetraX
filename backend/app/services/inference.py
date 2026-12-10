@@ -81,10 +81,11 @@ class RetinalInferencePipeline:
 
         if self.classifier.model is not None and self.classifier.model_status == ModelStatus.VERIFIED_TRAINED_CHECKPOINT:
             import cv2
+            architecture = getattr(self.classifier, "architecture", getattr(self.classifier, "backbone_name", "efficientnet_b0"))
             backbone_name = getattr(self.classifier, "backbone_name", "efficientnet_b0")
             input_size = int(getattr(self.classifier, "input_size", 160))
             img_in = image_rgb_160
-            if "vit" in str(backbone_name).lower() and (img_in.shape[0] != input_size or img_in.shape[1] != input_size):
+            if img_in.shape[0] != input_size or img_in.shape[1] != input_size:
                 img_in = cv2.resize(img_in, (input_size, input_size), interpolation=cv2.INTER_LINEAR)
 
             # 1. Normalize with ImageNet parameters
@@ -126,7 +127,8 @@ class RetinalInferencePipeline:
                 "inference_time_ms": elapsed_ms,
                 "temperature": round(self.classifier.temperature, 4),
                 "model_status": self.classifier.model_status,
-                "model_provenance": f"{getattr(self.classifier, 'backbone_name', 'efficientnet_b0')} (Trained Checkpoint + OATML BDL MC Dropout + Split Conformal)",
+                "architecture": architecture,
+                "model_provenance": f"{architecture} ({backbone_name} @ {input_size}px + OATML BDL MC Dropout + Split Conformal)",
                 "is_verified_checkpoint": True,
                 "device_used": str(self.classifier.device),
             })

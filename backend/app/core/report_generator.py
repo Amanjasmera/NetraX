@@ -172,17 +172,29 @@ class PDFReportGenerator:
         elements = []
 
         # =====================================================================
-        # 1. HEADER BANNER & IDENTIFIERS
+        # 1. HEADER BANNER & IDENTIFIERS (NETRA X Retina Clinic)
         # =====================================================================
+        raw_created = screening_data.get("created_at")
+        visit_date_str = datetime.utcnow().strftime("%d %b %Y")
+        if raw_created:
+            try:
+                visit_date_str = datetime.fromisoformat(str(raw_created).replace("Z", "")).strftime("%d %b %Y")
+            except Exception:
+                visit_date_str = str(raw_created)[:10]
+
         header_table = Table([
             [
-                Paragraph("<b>RetinaVision-AI Tele-Ophthalmology System</b>", title_style),
-                Paragraph(f"<b>Screening ID:</b> {screening_id[:16]}<br/><b>Report Date:</b> {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}", subtitle_style)
+                Paragraph("<b>NETRA X Retina Clinic</b>", title_style),
+                Paragraph(
+                    f"<b>Screening ID:</b> {escape(screening_id[:16])}<br/>"
+                    f"<b>Visit Date:</b> {escape(visit_date_str)}",
+                    subtitle_style,
+                ),
             ],
             [
-                Paragraph("AI-Assisted Retinal Microvasculature Diagnostics & Decision Support", subtitle_style),
-                Paragraph("<b>Benchmark:</b> AI Manthan 2.0 (Problem Statement 14) • <b>Active Hub:</b> Indore_Hub_v2", subtitle_style)
-            ]
+                Paragraph("Diabetic Retinopathy Tele-Ophthalmology &amp; Clinical Decision Support", subtitle_style),
+                Paragraph(f"<b>Generated:</b> {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}", subtitle_style),
+            ],
         ], colWidths=[355, 195])
         header_table.setStyle(TableStyle([
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
@@ -675,20 +687,72 @@ class PDFReportGenerator:
                 ('LEFTPADDING', (0, 0), (-1, -1), 5),
                 ('RIGHTPADDING', (0, 0), (-1, -1), 5),
             ]))
+            # Both OD (Right Eye) and OS (Left Eye) Side-by-Side Fundus Photos (when bilateral/visit scans present)
+            if visit_scans_rows:
+                od_scan = next((s for s in visit_scans_rows if str(s.eye_side).upper() in ("OD", "RIGHT")), None)
+                os_scan = next((s for s in visit_scans_rows if str(s.eye_side).upper() in ("OS", "LEFT")), None)
+                od_img_cell = safe_image(od_scan.original_image_path) if od_scan else Paragraph("Right Eye (OD)<br/>Not Captured", body_style)
+                os_img_cell = safe_image(os_scan.original_image_path) if os_scan else Paragraph("Left Eye (OS)<br/>Not Captured", body_style)
+                od_grade_str = (
+                    f"Retake ({od_scan.quality_status})"
+                    if od_scan and od_scan.quality_status != "PASS"
+                    else (
+                        f"AI Grade {od_scan.ai_icdr_grade} • Verified Grade {od_scan.doctor_override_grade if od_scan.doctor_override_grade is not None else 'Pending'}"
+                        if od_scan
+                        else "Not Scanned"
+                    )
+                )
+                os_grade_str = (
+                    f"Retake ({os_scan.quality_status})"
+                    if os_scan and os_scan.quality_status != "PASS"
+                    else (
+                        f"AI Grade {os_scan.ai_icdr_grade} • Verified Grade {os_scan.doctor_override_grade if os_scan.doctor_override_grade is not None else 'Pending'}"
+                        if os_scan
+                        else "Not Scanned"
+                    )
+                )
+                bilateral_table = Table(
+                    [
+                        [
+                            Paragraph(f"<b>Right Eye (OD)</b> — {escape(od_grade_str)}", bold_style),
+                            Paragraph(f"<b>Left Eye (OS)</b> — {escape(os_grade_str)}", bold_style),
+                        ],
+                        [od_img_cell, os_img_cell],
+                    ],
+                    colWidths=[275, 275],
+                )
+                bilateral_table.setStyle(TableStyle([
+                    ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#F1F5F9")),
+                    ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                    ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                    ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
+                    ('TOPPADDING', (0, 0), (-1, -1), 4),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+                ]))
+                elements.append(Paragraph("Side-by-Side Retinal Fundus Photographs (OD / OS)", section_heading))
+                elements.append(bilateral_table)
+                elements.append(Spacer(1, 6))
+
             elements.append(Paragraph("Clinic Visit — Both Eyes (OD / OS) Screening Summary", section_heading))
             elements.append(eyes_table)
             elements.append(Spacer(1, 6))
 
         doc_table = Table([
             [
-                Paragraph(f"<b>Reviewing Clinician:</b> {doc_name}", body_style),
+                Paragraph(f"<b>Reviewing Clinician:</b> {escape(str(doc_name))}", body_style),
                 Paragraph(f"<b>Doctor Confirmed Grade:</b> {doc_grade}", body_style),
                 Paragraph(f"<b>Digital Stamp:</b> <font color='{'#059669' if stamp_status == 'VERIFIED & SIGNED' else '#D97706'}'><b>✓ {stamp_status}</b></font>", body_style)
             ],
             [
-                Paragraph(f"<b>Doctor Clinical Notes:</b> {doc_notes}", body_style),
-                Paragraph(f"<b>Recommended Action:</b> {recommended_action_txt}", body_style),
-                Paragraph(f"<b>Follow-Up Date:</b> {followup_txt}<br/><b>Verified At:</b> {reviewed_time_str}", body_style)
+                Paragraph(f"<b>Doctor Clinical Notes:</b> {escape(str(doc_notes))}", body_style),
+                Paragraph(f"<b>Recommended Procedure / Action:</b> {escape(str(recommended_action_txt))}", body_style),
+                Paragraph(f"<b>Next Follow-Up Date:</b> {escape(str(followup_txt))}<br/><b>Verified At:</b> {escape(str(reviewed_time_str))}", body_style)
+            ],
+            [
+                Paragraph(f"<b>Clinician Name:</b> {escape(str(doc_name))}", body_style),
+                Paragraph("<b>Signature:</b> _________________________________", body_style),
+                Paragraph(f"<b>Clinic Date:</b> {escape(str(visit_date_str))}", body_style)
             ]
         ], colWidths=[200, 195, 155])
         doc_table.setStyle(TableStyle([

@@ -103,8 +103,34 @@ def apply_retinal_scans_migration(target_engine=None) -> str:
     return f"applied_sqlite:{MIGRATION_ID_001}"
 
 
+def apply_visits_reminder_migration(target_engine=None) -> str:
+    """Idempotently adds `reminder_called` and `reminded_at` to `visits` on PostgreSQL & SQLite."""
+    db_engine = target_engine or engine
+    inspector = inspect(db_engine)
+    tables = set(inspector.get_table_names())
+    if "visits" not in tables:
+        return "skipped_no_visits_table"
+
+    dialect = db_engine.dialect.name
+    if dialect == "postgresql":
+        with db_engine.begin() as conn:
+            conn.execute(text("ALTER TABLE visits ADD COLUMN IF NOT EXISTS reminder_called BOOLEAN NOT NULL DEFAULT FALSE"))
+            conn.execute(text("ALTER TABLE visits ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMPTZ"))
+        return "applied_postgresql:visits_reminder"
+
+    existing_cols = {col["name"] for col in inspector.get_columns("visits")}
+    with db_engine.begin() as conn:
+        if "reminder_called" not in existing_cols:
+            conn.execute(text("ALTER TABLE visits ADD COLUMN reminder_called BOOLEAN NOT NULL DEFAULT 0"))
+        if "reminded_at" not in existing_cols:
+            conn.execute(text("ALTER TABLE visits ADD COLUMN reminded_at TIMESTAMP"))
+    return "applied_sqlite:visits_reminder"
+
+
 def run_all_migrations(target_engine=None) -> str:
-    return apply_retinal_scans_migration(target_engine=target_engine)
+    res1 = apply_retinal_scans_migration(target_engine=target_engine)
+    res2 = apply_visits_reminder_migration(target_engine=target_engine)
+    return f"{res1}; {res2}"
 
 
 if __name__ == "__main__":

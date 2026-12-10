@@ -15,11 +15,62 @@ References:
     Neural Networks." CVPR Workshop 2020.
 """
 
+import math
 import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
 from typing import Tuple, Optional
+
+
+def reshape_vit_tokens_to_spatial(
+    tokens: torch.Tensor,
+    model: Optional[torch.nn.Module] = None,
+) -> Optional[torch.Tensor]:
+    """
+    Reshapes ViT token tensor (B, T, C) -> spatial feature map (B, C, grid, grid).
+    Dynamically computes `grid = int(math.sqrt(num_patch_tokens))` so both 16x16 grids
+    (224/14 RETFound-DINOv2) and 14x14 grids (224/16 RETFound-MAE) work cleanly
+    while skipping CLS and any register tokens.
+    """
+    if tokens.ndim != 3:
+        return None
+    b, total_tokens, c = tokens.shape
+    if total_tokens <= 1:
+        return None
+
+    backbone = getattr(model, "backbone", model) if model is not None else None
+    prefix_tokens: Optional[int] = None
+    if backbone is not None:
+        n_prefix = getattr(backbone, "num_prefix_tokens", None)
+        reg_tok = getattr(backbone, "reg_token", None)
+        n_reg = int(reg_tok.shape[1]) if isinstance(reg_tok, torch.Tensor) and reg_tok.ndim >= 2 else 0
+        for cand in (n_prefix, (int(n_prefix) + n_reg) if n_prefix is not None else None):
+            if cand is not None and (total_tokens - int(cand)) >= 1:
+                rem = total_tokens - int(cand)
+                g = int(math.sqrt(rem))
+                if g * g == rem:
+                    prefix_tokens = int(cand)
+                    break
+
+    if prefix_tokens is None:
+        # Infer CLS + optional register tokens count by picking the largest square patch grid <= total_tokens - 1
+        grid = int(math.sqrt(total_tokens - 1))
+        while grid > 0:
+            rem = total_tokens - (grid * grid)
+            if rem >= 1:
+                prefix_tokens = rem
+                break
+            grid -= 1
+        else:
+            return None
+
+    num_patch_tokens = total_tokens - prefix_tokens
+    grid = int(math.sqrt(num_patch_tokens))
+    if grid <= 0 or grid * grid != num_patch_tokens:
+        return None
+
+    return tokens[:, prefix_tokens:, :].transpose(1, 2).reshape(b, c, grid, grid)
 
 
 class RealGradCAM:
@@ -74,13 +125,13 @@ class RealGradCAM:
 
         grads = self.gradients
         acts = self.activations
-        # Handle ViT sequence tokens (B, 1 + H_p * W_p, C) -> (B, C, H_p, W_p)
+        # Handle ViT sequence tokens (e.g., 16x16 DINOv2 or 14x14 MAE, skipping CLS + register tokens)
         if acts.ndim == 3 and grads.ndim == 3:
-            patch_count = acts.shape[1] - 1
-            side = int(round(patch_count ** 0.5))
-            if side * side == patch_count and side > 0:
-                acts = acts[:, 1:, :].transpose(1, 2).reshape(acts.shape[0], acts.shape[2], side, side)
-                grads = grads[:, 1:, :].transpose(1, 2).reshape(grads.shape[0], grads.shape[2], side, side)
+            acts_sp = reshape_vit_tokens_to_spatial(acts, self.model)
+            grads_sp = reshape_vit_tokens_to_spatial(grads, self.model)
+            if acts_sp is not None and grads_sp is not None:
+                acts = acts_sp
+                grads = grads_sp
             else:
                 return np.full((input_tensor.shape[2], input_tensor.shape[3]), 0.5, dtype=np.float32)
 

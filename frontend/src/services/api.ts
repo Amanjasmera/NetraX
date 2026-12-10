@@ -14,7 +14,10 @@ import {
   DoctorQueueItem,
   ClinicDevice,
   Patient,
-  ScanVerifyPayload
+  ScanVerifyPayload,
+  FollowUpItem,
+  FollowUpWindow,
+  PatientHistoryResponse
 } from '../types';
 
 const useSameOrigin = (import.meta.env.VITE_SAME_ORIGIN || '').trim().toLowerCase() === 'true';
@@ -309,6 +312,7 @@ export async function getDatabaseHealth(): Promise<{ status: string; connected: 
 // =====================================================================
 
 export interface PatientCreatePayload {
+  patient_code?: string | null;
   full_name: string;
   age: number;
   gender: string;
@@ -326,12 +330,53 @@ export interface PatientCreatePayload {
 export async function searchPatientsByPhone(phone: string): Promise<Patient[]> {
   const trimmed = phone.trim();
   if (!trimmed) return [];
-  const res = await safeFetch(`${API_ROOT}/patients?phone=${encodeURIComponent(trimmed)}`, {
+  const res = await safeFetch(`${API_ROOT}/patients/search?phone=${encodeURIComponent(trimmed)}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || 'Failed to search patients by phone.');
+  }
+  return res.json();
+}
+
+export async function getPatientHistory(patientId: number): Promise<PatientHistoryResponse> {
+  const res = await safeFetch(`${API_ROOT}/patients/${patientId}/history`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to load patient visit history.');
+  }
+  return res.json();
+}
+
+export async function getFollowUps(windowFilter: FollowUpWindow = 'all'): Promise<FollowUpItem[]> {
+  const res = await safeFetch(`${API_ROOT}/followups?window=${encodeURIComponent(windowFilter)}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to fetch scheduled follow-ups.');
+  }
+  return res.json();
+}
+
+export async function updateVisitReminderStatus(
+  visitId: number,
+  reminderCalled?: boolean
+): Promise<{ status: string; visit_id: number; reminder_called: boolean; reminded_at: string | null }> {
+  const res = await safeFetch(`${API_ROOT}/visits/${visitId}/reminder-status`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getAuthHeaders(),
+    },
+    body: JSON.stringify(reminderCalled === undefined ? {} : { reminder_called: reminderCalled }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to update reminder status.');
   }
   return res.json();
 }

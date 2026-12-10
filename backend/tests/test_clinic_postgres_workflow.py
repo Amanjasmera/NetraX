@@ -521,3 +521,146 @@ def test_retinal_scan_quality_conformal_summary_schemas_and_migration(tmp_path):
     legacy_engine.dispose()
 
 
+def test_clinic_search_history_followups_reminder_and_branded_pdf(tmp_path):
+    """Verifies Reception search alias, custom patient_code, repeat-patient history (>=2 visits),
+    follow-up window filtering (all|3m|6m|overdue), reminder toggle, and branded Clinic PDF."""
+    import io
+    from datetime import timedelta
+    import pypdf
+
+    init_db()
+    with TestClient(app) as client:
+        # 1. Create patient with custom patient_code + unique phone
+        res_pat = client.post(
+            "/api/patients",
+            json={
+                "patient_code": "NX-2026-9901",
+                "full_name": "Sunita Devi",
+                "age": 59,
+                "gender": "Female",
+                "phone": "+91 9811122233",
+                "diabetes_years": 9.5,
+                "blood_sugar": "178 mg/dL",
+                "blood_pressure": "134/84 mmHg",
+            },
+        )
+        assert res_pat.status_code == 201
+        pat_id = res_pat.json()["id"]
+        assert res_pat.json()["patient_code"] == "NX-2026-9901"
+
+        # 2. Instant phone & patient_code lookup via /api/patients/search
+        res_search = client.get("/api/patients/search?phone=9811122233")
+        assert res_search.status_code == 200
+        assert any(p["patient_code"] == "NX-2026-9901" for p in res_search.json())
+
+        # 3. Create 2 visits with different follow-up windows (overdue vs 3m vs 6m)
+        db = SessionLocal()
+        try:
+            today = date.today()
+            v1 = Visit(
+                patient_id=pat_id,
+                priority_level="normal",
+                status="verified",
+                next_followup_date=today - timedelta(days=5),
+            )
+            v2 = Visit(
+                patient_id=pat_id,
+                priority_level="high",
+                status="pending_review",
+                next_followup_date=today + timedelta(days=75),
+            )
+            db.add_all([v1, v2])
+            db.commit()
+            db.refresh(v1)
+            db.refresh(v2)
+            v1_id, v2_id = v1.id, v2.id
+
+            sample_ok = BACKEND_DIR.parent / "frontend" / "public" / "samples" / "sample_severe_grade3.jpg"
+            s1 = RetinalScan(
+                visit_id=v1_id,
+                eye_side="OD",
+                original_image_path=str(sample_ok),
+                image_quality_ok=True,
+                quality_status="PASS",
+                ai_icdr_grade=1,
+                predicted_grade=1,
+                doctor_override_grade=1,
+                recommended_action="Follow-up in 6 months",
+                doctor_notes="Baseline mild NPDR",
+            )
+            s2 = RetinalScan(
+                visit_id=v2_id,
+                eye_side="OD",
+                original_image_path=str(sample_ok),
+                image_quality_ok=True,
+                quality_status="PASS",
+                ai_icdr_grade=3,
+                predicted_grade=3,
+                recommended_action="Urgent OCT Scan",
+            )
+            s2_os = RetinalScan(
+                visit_id=v2_id,
+                eye_side="OS",
+                original_image_path=str(sample_ok),
+                image_quality_ok=True,
+                quality_status="PASS",
+                ai_icdr_grade=2,
+                predicted_grade=2,
+                recommended_action="Follow-up in 3 months",
+            )
+            db.add_all([s1, s2, s2_os])
+            db.commit()
+        finally:
+            db.close()
+
+        # 4. Repeat-patient history returns >= 2 chronological visits with verified grades
+        hist_res = client.get(f"/api/patients/{pat_id}/history")
+        assert hist_res.status_code == 200
+        hist = hist_res.json()
+        assert hist["visit_count"] >= 2
+        assert len(hist["visits"]) >= 2
+
+        # 5. Follow-up window queries (`overdue`, `3m`, `6m`, `all`) & reminder toggle
+        overdue = client.get("/api/followups?window=overdue").json()
+        assert any(f["visit_id"] == v1_id and f["is_overdue"] is True for f in overdue)
+        win_3m = client.get("/api/followups?window=3m").json()
+        assert any(f["visit_id"] == v2_id and f["is_overdue"] is False for f in win_3m)
+
+        rem_res = client.patch(f"/api/visits/{v1_id}/reminder-status", json={"reminder_called": True})
+        assert rem_res.status_code == 200
+        assert rem_res.json()["reminder_called"] is True
+
+        # 6. Verify Branded NETRA X Retina Clinic PDF renders OD/OS & Clinician Signature space
+        from app.core.report_generator import PDFReportGenerator
+        from app.services.screening_service import ScreeningService
+
+        sample_ok = BACKEND_DIR.parent / "frontend" / "public" / "samples" / "sample_severe_grade3.jpg"
+        svc = ScreeningService()
+        scr = svc.process_screening(
+            db=SessionLocal(),
+            image_bytes=sample_ok.read_bytes(),
+            patient_name="PDF Clinic Brand Check",
+            age=62,
+            gender="Male",
+            eye_side="RIGHT",
+            patient_id=pat_id,
+            visit_id=v2_id,
+        )
+        pdf_path = PDFReportGenerator.generate_report(
+            scr["record_id"],
+            output_filename="test_branded_clinic_report.pdf",
+            db=SessionLocal(),
+        )
+        try:
+            pdf_text = "\n".join(
+                p.extract_text() or "" for p in pypdf.PdfReader(pdf_path).pages
+            )
+            assert "NETRA X Retina Clinic" in pdf_text
+            assert "Side-by-Side Retinal Fundus Photographs (OD / OS)" in pdf_text
+            assert "Clinician Name:" in pdf_text
+            assert "Signature:" in pdf_text
+        finally:
+            Path(pdf_path).unlink(missing_ok=True)
+
+
+

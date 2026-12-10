@@ -361,3 +361,57 @@ export interface ClinicDevice {
   created_at?: string;
 }
 
+export type FollowUpWindow = 'all' | '3m' | '6m' | 'overdue';
+
+export interface FollowUpItem {
+  visit_id: number;
+  patient_id: number;
+  patient_code?: string | null;
+  full_name: string;
+  phone?: string | null;
+  last_verified_grade?: number | null;
+  recommended_action?: string | null;
+  next_followup_date: string;
+  is_overdue: boolean;
+  reminder_called: boolean;
+  reminded_at?: string | null;
+  visit_status: string;
+}
+
+export interface PatientHistoryScanItem {
+  scan_id: number;
+  visit_id: number;
+  eye_side: 'OD' | 'OS' | string;
+  original_image_url?: string | null;
+  gradcam_image_url?: string | null;
+  quality_status: string;
+  quality_score: number;
+  ai_icdr_grade: number;
+  predicted_grade?: number | null;
+  prediction_set: number[];
+  uncertainty_score: number;
+  needs_doctor_review: boolean;
+  doctor_override_grade?: number | null;
+  verified_grade: number;
+  doctor_notes?: string | null;
+  recommended_action?: string | null;
+  verified_at?: string | null;
+}
+
+export interface PatientHistoryVisit {
+  visit_id: number;
+  visit_date: string;
+  status: string;
+  priority_level: string;
+  next_followup_date?: string | null;
+  reminder_called: boolean;
+  reminded_at?: string | null;
+  scans: PatientHistoryScanItem[];
+}
+
+export interface PatientHistoryResponse {
+  patient: Patient;
+  visit_count: number;
+  visits: PatientHistoryVisit[];
+}
+
