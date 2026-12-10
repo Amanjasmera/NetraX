@@ -1,0 +1,235 @@
+from datetime import date, datetime
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
+
+from app.config import REPORT_DIR
+from app.core.auth import require_doctor
+from app.core.report_generator import PDFReportGenerator
+from app.core.triage import get_triage_info
+from app.database import get_db
+from app.models import (
+    ActiveLearningLog,
+    DoctorReview,
+    RetinalScan,
+    ScanVerifyPayload,
+    Screening,
+    User,
+    Visit,
+)
+from app.services.active_learning import DEFAULT_DATASET_VERSION_TAG
+from app.services.screening_service import ScreeningService
+
+router = APIRouter(tags=["Clinic Scans & Visits"])
+
+
+def _parse_followup_date(raw_val) -> Optional[date]:
+    if raw_val is None or raw_val == "":
+        return None
+    if isinstance(raw_val, date) and not isinstance(raw_val, datetime):
+        return raw_val
+    if isinstance(raw_val, datetime):
+        return raw_val.date()
+    return date.fromisoformat(str(raw_val).strip()[:10])
+
+
+@router.patch("/scans/{scan_id}/verify", summary="Verify or Override Retinal Scan & Save Clinical Notes")
+def verify_retinal_scan(
+    scan_id: int,
+    payload: ScanVerifyPayload,
+    current_user: User = Depends(require_doctor),
+    db: Session = Depends(get_db),
+):
+    """
+    Doctor verification endpoint for normalized `retinal_scans` & `visits`:
+    - Persists `doctor_id`, `doctor_override_grade`, `doctor_notes`, `recommended_action`, `verified_at`
+    - Updates parent `visits.next_followup_date` & `visits.status`
+    - Synchronizes linked legacy `screenings`, `doctor_reviews`, and `active_learning_logs`
+    """
+    scan = db.query(RetinalScan).filter(RetinalScan.id == scan_id).first()
+    if not scan:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Retinal scan {scan_id} not found.",
+        )
+
+    visit = db.query(Visit).filter(Visit.id == scan.visit_id).first()
+    if not visit:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent visit for scan {scan_id} not found.",
+        )
+
+    now_utc = datetime.utcnow()
+    try:
+        followup_dt = _parse_followup_date(payload.next_followup_date)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid next_followup_date format. Use YYYY-MM-DD.",
+        )
+
+    effective_grade = (
+        payload.doctor_override_grade
+        if payload.doctor_override_grade is not None
+        else scan.ai_icdr_grade
+    )
+    was_overridden = bool(
+        payload.doctor_override_grade is not None
+        and payload.doctor_override_grade != scan.ai_icdr_grade
+    )
+
+    # 1. Update normalized retinal_scan row
+    scan.doctor_id = current_user.id
+    scan.doctor_override_grade = effective_grade
+    scan.doctor_notes = payload.doctor_notes.strip()
+    scan.recommended_action = (
+        payload.recommended_action.strip()
+        if payload.recommended_action and payload.recommended_action.strip()
+        else get_triage_info(effective_grade)["action_en"]
+    )
+    scan.verified_at = now_utc
+
+    # 2. Update parent visit row
+    if followup_dt is not None:
+        visit.next_followup_date = followup_dt
+    visit.status = "verified"
+
+    # Recompute visit priority reflecting clinician-confirmed severity if upgraded
+    max_grade = max(
+        [
+            (s.doctor_override_grade if s.doctor_override_grade is not None else s.ai_icdr_grade)
+            for s in visit.retinal_scans
+        ]
+        or [effective_grade]
+    )
+    any_uncertain = any(bool(s.is_uncertain and s.verified_at is None) for s in visit.retinal_scans)
+    if max_grade >= 3:
+        visit.priority_level = "high"
+    elif any_uncertain:
+        visit.priority_level = "uncertain"
+    elif max_grade == 2:
+        visit.priority_level = "moderate"
+    else:
+        visit.priority_level = "normal"
+
+    # 3. Synchronize paired Screening + DoctorReview + ActiveLearningLog
+    doc_name = current_user.full_name or current_user.username or "Doctor"
+    doc_license = current_user.license_id or "MCI-CLINICAL"
+    target_review_status = payload.review_status or (
+        "URGENT_FOLLOWUP" if effective_grade >= 3 else "REVIEWED"
+    )
+
+    screening = db.query(Screening).filter(Screening.retinal_scan_id == scan.id).first()
+    if screening:
+        target_record_id = screening.record_id or str(screening.id)
+        screening.doctor_final_grade = effective_grade
+        screening.ai_overridden = was_overridden
+        screening.icdr_grade = effective_grade
+        screening.doctor_suggestion = scan.doctor_notes
+        screening.clinician_notes = scan.doctor_notes
+        screening.doctor_notes = scan.doctor_notes
+        screening.review_status = target_review_status
+        screening.approval_status = "CLINICIAN_SIGNED_OFF"
+        screening.status = "Doctor Verified"
+        screening.reviewed_by_doctor_id = current_user.id
+        screening.reviewed_at = now_utc
+        screening.requires_manual_doctor_review = False
+        if payload.doctor_contact_info is not None:
+            screening.doctor_contact_info = payload.doctor_contact_info.strip() or None
+
+        review = db.query(DoctorReview).filter(DoctorReview.screening_id == target_record_id).first()
+        if not review:
+            review = DoctorReview(
+                screening_id=target_record_id,
+                doctor_name=doc_name,
+                doctor_license=doc_license,
+                confirmed_grade=effective_grade,
+                was_overridden=was_overridden,
+                referral_recommendation=scan.recommended_action or "Specialist clinical review complete.",
+                clinical_notes=scan.doctor_notes,
+                reviewed_at=now_utc,
+            )
+            db.add(review)
+        else:
+            review.doctor_name = doc_name
+            review.doctor_license = doc_license
+            review.confirmed_grade = effective_grade
+            review.was_overridden = was_overridden
+            review.referral_recommendation = scan.recommended_action or review.referral_recommendation
+            review.clinical_notes = scan.doctor_notes
+            review.reviewed_at = now_utc
+
+        al_log = (
+            db.query(ActiveLearningLog)
+            .filter(ActiveLearningLog.screening_id == target_record_id)
+            .first()
+        )
+        if not al_log:
+            al_log = ActiveLearningLog(
+                screening_id=target_record_id,
+                verified_label=effective_grade,
+                dataset_tag=DEFAULT_DATASET_VERSION_TAG,
+                ai_predicted_grade=scan.ai_icdr_grade,
+                was_overridden=was_overridden,
+                doctor_name=doc_name,
+                clinical_notes=scan.doctor_notes,
+                uncertainty_score=scan.uncertainty_score,
+                image_path=scan.original_image_path,
+                updated_at=now_utc,
+            )
+            db.add(al_log)
+        else:
+            al_log.verified_label = effective_grade
+            al_log.was_overridden = was_overridden
+            al_log.doctor_name = doc_name
+            al_log.clinical_notes = scan.doctor_notes
+            al_log.updated_at = now_utc
+
+    db.commit()
+    db.refresh(scan)
+    db.refresh(visit)
+
+    screening_dict = (
+        ScreeningService.get_screening_dict(db, screening.record_id) if screening else None
+    )
+
+    return {
+        "status": "success",
+        "scan_id": scan.id,
+        "visit_id": visit.id,
+        "visit_status": visit.status,
+        "priority_level": visit.priority_level,
+        "next_followup_date": visit.next_followup_date.isoformat() if visit.next_followup_date else None,
+        "eye_side": scan.eye_side,
+        "ai_icdr_grade": scan.ai_icdr_grade,
+        "doctor_override_grade": scan.doctor_override_grade,
+        "ai_overridden": was_overridden,
+        "doctor_notes": scan.doctor_notes,
+        "recommended_action": scan.recommended_action,
+        "verified_at": scan.verified_at.isoformat() if scan.verified_at else None,
+        "reviewed_by_doctor_name": doc_name,
+        "review_status": target_review_status,
+        "approval_status": "CLINICIAN_SIGNED_OFF",
+        "screening": screening_dict,
+    }
+
+
+@router.get("/visits/{visit_id}/report.pdf", summary="Generate Printable Clinic PDF Report for Visit (OD/OS)")
+def download_visit_pdf_report(visit_id: int, db: Session = Depends(get_db)):
+    """Generates and returns a fresh printable PDF report directly from PostgreSQL visit + OD/OS scans."""
+    visit = db.query(Visit).filter(Visit.id == visit_id).first()
+    if not visit:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit {visit_id} not found.")
+
+    pdf_filename = f"NETRA_X_Visit_{visit_id}_Report.pdf"
+    pdf_path = REPORT_DIR / pdf_filename
+    PDFReportGenerator.generate_visit_report(visit_id=visit_id, output_filename=pdf_filename, db=db)
+
+    return FileResponse(
+        str(pdf_path),
+        media_type="application/pdf",
+        filename=pdf_filename,
+    )
+

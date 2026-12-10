@@ -1,59 +1,248 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, date
 from typing import Optional, Dict, Any, List, Union
-from sqlalchemy import Column, String, Integer, Float, Boolean, DateTime, ForeignKey, Text, JSON
-from sqlalchemy.orm import relationship
+from sqlalchemy import (
+    Column,
+    String,
+    Integer,
+    Float,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Text,
+    JSON,
+    event,
+)
+from sqlalchemy.orm import relationship, synonym
 from pydantic import BaseModel, Field
 
 from app.database import Base
 
+
 # =====================================================================
-# SQLALCHEMY ORM PRODUCTION-READY SCHEMAS (AI Manthan 2.0 - PS14)
+# NORMALIZED RELATIONAL CLINIC & SCREENING SCHEMA (PostgreSQL)
 # =====================================================================
+
+class User(Base):
+    """
+    1. users table (Relational Clinic RBAC Schema):
+       id (PK), full_name, email (unique), password_hash,
+       role ('technician' | 'doctor' | 'admin' | compatibility 'user'), created_at.
+    """
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    full_name = Column(String(120), nullable=False)
+    email = Column(String(120), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    role = Column(String(20), nullable=False, default="technician")
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, index=True)
+
+    # Compatibility / clinician licensing attributes
+    license_id = Column(String(60), nullable=True)
+    username = Column(String(60), unique=True, nullable=True, index=True)
+    license_number = Column(String(60), nullable=True)
+    is_verified = Column(Boolean, default=True)
+
+    # ORM synonym so legacy code referencing User.hashed_password resolves cleanly
+    hashed_password = synonym("password_hash")
+
+    # Relationships
+    created_visits = relationship(
+        "Visit",
+        foreign_keys="[Visit.technician_id]",
+        back_populates="technician",
+    )
+    verified_scans = relationship(
+        "RetinalScan",
+        foreign_keys="[RetinalScan.doctor_id]",
+        back_populates="doctor",
+    )
+    uploaded_screenings = relationship(
+        "Screening",
+        foreign_keys="[Screening.uploaded_by_id]",
+        back_populates="uploaded_by",
+    )
+    reviewed_screenings = relationship(
+        "Screening",
+        foreign_keys="[Screening.reviewed_by_doctor_id]",
+        back_populates="reviewed_by_doctor",
+    )
+
+    def __init__(self, **kwargs):
+        if "hashed_password" in kwargs and "password_hash" not in kwargs:
+            kwargs["password_hash"] = kwargs.pop("hashed_password")
+        if "license_id" in kwargs and "license_number" not in kwargs:
+            kwargs["license_number"] = kwargs["license_id"]
+        elif "license_number" in kwargs and "license_id" not in kwargs:
+            kwargs["license_id"] = kwargs["license_number"]
+
+        if "name" in kwargs and "full_name" not in kwargs:
+            kwargs["full_name"] = kwargs.pop("name")
+
+        if "username" not in kwargs:
+            if "email" in kwargs and kwargs["email"]:
+                kwargs["username"] = kwargs["email"].split("@")[0]
+            elif "full_name" in kwargs:
+                kwargs["username"] = kwargs["full_name"].lower().replace(" ", "_")
+
+        if "id" in kwargs and isinstance(kwargs["id"], str) and not kwargs["id"].isdigit():
+            kwargs.pop("id")
+
+        super().__init__(**kwargs)
+
+    @property
+    def name(self):
+        return self.full_name
+
 
 class Patient(Base):
     """
-    1. patients table (Production PostgreSQL Schema):
-       id (Integer PK), name (Index), age, gender, diabetes_history, symptoms, created_at.
+    2. patients table (Normalized Clinic Schema):
+       id (PK), patient_code (NX-YYYY-XXXX), full_name, age, gender,
+       phone (indexed), address_or_village, diabetes_years, blood_sugar,
+       blood_pressure, has_hypertension, eye_symptoms, prior_eye_treatment, created_at.
     """
     __tablename__ = "patients"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    name = Column(String(120), nullable=False, index=True)
+    patient_code = Column(
+        String(32),
+        unique=True,
+        nullable=False,
+        index=True,
+        default=lambda: f"NX-TMP-{uuid.uuid4().hex[:10]}",
+    )
+    full_name = Column(String(120), nullable=False, index=True)
     age = Column(Integer, nullable=False)
     gender = Column(String(20), nullable=False)
-    diabetes_history = Column(String(255), default="Type 2 Diabetes")
-    symptoms = Column(Text, nullable=True)
+    phone = Column(String(30), nullable=True, index=True)
+    address_or_village = Column(String(255), nullable=True)
+    diabetes_years = Column(Float, nullable=True)
+    blood_sugar = Column(String(50), nullable=True)
+    blood_pressure = Column(String(50), nullable=True)
+    has_hypertension = Column(Boolean, nullable=False, default=False)
+    eye_symptoms = Column(Text, nullable=True)
+    prior_eye_treatment = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow, index=True)
 
-    # Legacy compatibility column
-    full_name = Column(String(120), nullable=True, index=True)
+    # Compatibility summary column
+    diabetes_history = Column(String(255), default="Type 2 Diabetes")
+
+    # Synonyms keeping existing Python callers working cleanly
+    name = synonym("full_name")
+    symptoms = synonym("eye_symptoms")
 
     # Relationships
+    visits = relationship("Visit", back_populates="patient", cascade="all, delete-orphan")
     screenings = relationship("Screening", back_populates="patient", cascade="all, delete-orphan")
 
     def __init__(self, **kwargs):
-        if "full_name" in kwargs and "name" not in kwargs:
-            kwargs["name"] = kwargs["full_name"]
-        elif "name" in kwargs and "full_name" not in kwargs:
-            kwargs["full_name"] = kwargs["name"]
+        if "name" in kwargs and "full_name" not in kwargs:
+            kwargs["full_name"] = kwargs.pop("name")
+        if "symptoms" in kwargs and "eye_symptoms" not in kwargs:
+            kwargs["eye_symptoms"] = kwargs.pop("symptoms")
+        if "blood_sugar" in kwargs and kwargs["blood_sugar"] is not None:
+            kwargs["blood_sugar"] = str(kwargs["blood_sugar"])
+        if "diabetes_history" not in kwargs:
+            parts = []
+            if kwargs.get("diabetes_years") is not None:
+                parts.append(f"Diabetes {kwargs['diabetes_years']} yrs")
+            if kwargs.get("has_hypertension"):
+                parts.append("Hypertension")
+            if kwargs.get("prior_eye_treatment"):
+                parts.append(f"Prior Tx: {kwargs['prior_eye_treatment']}")
+            kwargs["diabetes_history"] = " | ".join(parts) if parts else "Type 2 Diabetes"
         super().__init__(**kwargs)
 
 
+@event.listens_for(Patient, "after_insert")
+def _assign_patient_code(mapper, connection, target):
+    """Auto-generates deterministic human-readable patient_code like NX-2026-0001."""
+    if not target.patient_code or str(target.patient_code).startswith("NX-TMP-"):
+        year = (target.created_at.year if target.created_at else datetime.utcnow().year)
+        code = f"NX-{year}-{int(target.id):04d}"
+        connection.execute(
+            Patient.__table__.update()
+            .where(Patient.__table__.c.id == target.id)
+            .values(patient_code=code)
+        )
+        target.patient_code = code
+
+
+class Visit(Base):
+    """
+    3. visits table (Clinic Visit Workflow):
+       id (PK), patient_id (FK -> patients.id), technician_id (FK -> users.id),
+       visit_date, priority_level ('high'|'moderate'|'normal'|'uncertain'),
+       status ('pending_review'|'verified'), next_followup_date, created_at.
+    """
+    __tablename__ = "visits"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    patient_id = Column(Integer, ForeignKey("patients.id", ondelete="CASCADE"), nullable=False, index=True)
+    technician_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    visit_date = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False, index=True)
+    priority_level = Column(String(20), nullable=False, default="normal", index=True)
+    status = Column(String(30), nullable=False, default="pending_review", index=True)
+    next_followup_date = Column(Date, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, index=True)
+
+    # Relationships
+    patient = relationship("Patient", back_populates="visits")
+    technician = relationship("User", foreign_keys=[technician_id], back_populates="created_visits")
+    retinal_scans = relationship("RetinalScan", back_populates="visit", cascade="all, delete-orphan")
+    screenings = relationship("Screening", back_populates="visit")
+
+
+class RetinalScan(Base):
+    """
+    4. retinal_scans table (Normalized Eye-Level AI Inference & Doctor Verification):
+       id (PK), visit_id (FK -> visits.id), eye_side ('OD'|'OS'),
+       original_image_path, gradcam_image_path, image_quality_ok, ai_icdr_grade (0-4),
+       uncertainty_score, is_uncertain, doctor_id (FK -> users.id, nullable),
+       doctor_override_grade (0-4, nullable), doctor_notes, recommended_action, verified_at.
+    """
+    __tablename__ = "retinal_scans"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    visit_id = Column(Integer, ForeignKey("visits.id", ondelete="CASCADE"), nullable=False, index=True)
+    eye_side = Column(String(10), nullable=False, default="OD")
+    original_image_path = Column(String(500), nullable=False)
+    gradcam_image_path = Column(String(500), nullable=True)
+    image_quality_ok = Column(Boolean, nullable=False, default=True)
+    ai_icdr_grade = Column(Integer, nullable=False, default=0, index=True)
+    uncertainty_score = Column(Float, nullable=False, default=0.0)
+    is_uncertain = Column(Boolean, nullable=False, default=False, index=True)
+    doctor_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    doctor_override_grade = Column(Integer, nullable=True)
+    doctor_notes = Column(Text, nullable=True)
+    recommended_action = Column(Text, nullable=True)
+    verified_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Relationships
+    visit = relationship("Visit", back_populates="retinal_scans")
+    doctor = relationship("User", foreign_keys=[doctor_id], back_populates="verified_scans")
+    screening = relationship("Screening", uselist=False, back_populates="retinal_scan")
+
+
+# =====================================================================
+# EXTENDED CLINICAL AUDIT & ACTIVE LEARNING TABLES
+# =====================================================================
+
 class Screening(Base):
     """
-    2. screenings table (Production PostgreSQL Schema):
-       id (Integer PK), record_id (UUID Unique Index), patient_id (Integer FK -> patients.id),
-       eye_side, icdr_grade (0-4), stage_label, model_confidence,
-       entropy, epistemic_uncertainty, aleatoric_uncertainty,
-       hard_exudates, soft_exudates, approval_status, clinician_notes,
-       raw_image_url, heatmap_image_url, created_at.
+    Extended clinical screening record table linking Patient/Visit/RetinalScan
+    with Predictions, Lesions, Active Learning logs, and Clinic Devices.
     """
     __tablename__ = "screenings"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     record_id = Column(String(64), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     patient_id = Column(Integer, ForeignKey("patients.id", ondelete="CASCADE"), nullable=False, index=True)
+    visit_id = Column(Integer, ForeignKey("visits.id", ondelete="SET NULL"), nullable=True, index=True)
+    retinal_scan_id = Column(Integer, ForeignKey("retinal_scans.id", ondelete="SET NULL"), nullable=True, index=True)
     eye_side = Column(String(50), nullable=False, default="Right Eye (OD)")
     icdr_grade = Column(Integer, nullable=False, default=0, index=True)
     stage_label = Column(String(80), nullable=False, default="No DR")
@@ -85,7 +274,7 @@ class Screening(Base):
     doctor_final_grade = Column(Integer, nullable=True)
     ai_overridden = Column(Boolean, default=False, index=True)
 
-    # Legacy pipeline & audit columns
+    # Pipeline & audit columns
     raw_image_path = Column(String(500), nullable=True)
     preprocessed_image_path = Column(String(500), nullable=True)
     iqa_passed = Column(Boolean, default=False, index=True)
@@ -109,13 +298,15 @@ class Screening(Base):
 
     # Relationships
     patient = relationship("Patient", back_populates="screenings")
+    visit = relationship("Visit", back_populates="screenings")
+    retinal_scan = relationship("RetinalScan", back_populates="screening")
     prediction = relationship(
         "Prediction",
         uselist=False,
         back_populates="screening",
         cascade="all, delete-orphan",
         primaryjoin="Screening.record_id == Prediction.screening_id",
-        foreign_keys="[Prediction.screening_id]"
+        foreign_keys="[Prediction.screening_id]",
     )
     lesion = relationship(
         "Lesion",
@@ -123,7 +314,7 @@ class Screening(Base):
         back_populates="screening",
         cascade="all, delete-orphan",
         primaryjoin="Screening.record_id == Lesion.screening_id",
-        foreign_keys="[Lesion.screening_id]"
+        foreign_keys="[Lesion.screening_id]",
     )
     doctor_review = relationship(
         "DoctorReview",
@@ -131,27 +322,26 @@ class Screening(Base):
         back_populates="screening",
         cascade="all, delete-orphan",
         primaryjoin="Screening.record_id == DoctorReview.screening_id",
-        foreign_keys="[DoctorReview.screening_id]"
+        foreign_keys="[DoctorReview.screening_id]",
     )
     active_learning_logs = relationship(
         "ActiveLearningLog",
         back_populates="screening",
         cascade="all, delete-orphan",
         primaryjoin="Screening.record_id == ActiveLearningLog.screening_id",
-        foreign_keys="[ActiveLearningLog.screening_id]"
+        foreign_keys="[ActiveLearningLog.screening_id]",
     )
     audit_logs = relationship(
         "AuditLog",
         back_populates="screening",
         cascade="all, delete-orphan",
         primaryjoin="Screening.record_id == AuditLog.screening_id",
-        foreign_keys="[AuditLog.screening_id]"
+        foreign_keys="[AuditLog.screening_id]",
     )
     uploaded_by = relationship("User", foreign_keys=[uploaded_by_id], back_populates="uploaded_screenings")
     reviewed_by_doctor = relationship("User", foreign_keys=[reviewed_by_doctor_id], back_populates="reviewed_screenings")
 
     def __init__(self, **kwargs):
-        # Allow legacy code passing string id to set record_id
         if "record_id" not in kwargs:
             if "id" in kwargs and isinstance(kwargs["id"], str):
                 kwargs["record_id"] = kwargs.pop("id")
@@ -202,11 +392,7 @@ class Screening(Base):
 
 
 class Lesion(Base):
-    """
-    3. lesions table:
-       screening_id, microaneurysm_count, hemorrhage_count,
-       hard_exudate_count, soft_exudate_count, mask_url.
-    """
+    """Microvasculature suspected lesion summary table."""
     __tablename__ = "lesions"
 
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -217,7 +403,6 @@ class Lesion(Base):
     soft_exudate_count = Column(Integer, default=0)
     mask_url = Column(String(500), nullable=True)
 
-    # Internal pipeline metadata
     mask_path = Column(String(500), nullable=True)
     classification_note = Column(String(255), default="Suspected lesion candidates")
     method = Column(String(80), default="OPENCV_MORPHOLOGICAL_FALLBACK")
@@ -227,20 +412,15 @@ class Lesion(Base):
         "Screening",
         back_populates="lesion",
         primaryjoin="Screening.record_id == Lesion.screening_id",
-        foreign_keys="[Lesion.screening_id]"
+        foreign_keys="[Lesion.screening_id]",
     )
 
 
-# Alias for backwards compatibility
 LesionSummary = Lesion
 
 
 class DoctorReview(Base):
-    """
-    4. doctor_reviews table:
-       screening_id, doctor_name, doctor_license, confirmed_grade,
-       was_overridden, referral_recommendation, clinical_notes, reviewed_at.
-    """
+    """Ophthalmologist clinical verification log."""
     __tablename__ = "doctor_reviews"
 
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -257,16 +437,12 @@ class DoctorReview(Base):
         "Screening",
         back_populates="doctor_review",
         primaryjoin="Screening.record_id == DoctorReview.screening_id",
-        foreign_keys="[DoctorReview.screening_id]"
+        foreign_keys="[DoctorReview.screening_id]",
     )
 
 
 class ActiveLearningLog(Base):
-    """
-    5. active_learning_logs table:
-       screening_id, verified_label, dataset_tag ("Indore_Hub_Active_v1.1"), updated_at
-       Stores clinician-verified samples for continual PyTorch fine-tuning and domain adaptation.
-    """
+    """Clinician-verified samples logged for continual PyTorch fine-tuning."""
     __tablename__ = "active_learning_logs"
 
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -285,22 +461,20 @@ class ActiveLearningLog(Base):
         "Screening",
         back_populates="active_learning_logs",
         primaryjoin="Screening.record_id == ActiveLearningLog.screening_id",
-        foreign_keys="[ActiveLearningLog.screening_id]"
+        foreign_keys="[ActiveLearningLog.screening_id]",
     )
 
 
 class Prediction(Base):
-    """
-    Deep Learning Model Prediction details & probability distribution.
-    """
+    """Deep Learning Model Prediction details & probability distribution."""
     __tablename__ = "predictions"
 
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     screening_id = Column(String(64), ForeignKey("screenings.record_id", ondelete="CASCADE"), nullable=False, unique=True)
-    predicted_grade = Column(Integer, nullable=False, index=True)  # 0 to 4
+    predicted_grade = Column(Integer, nullable=False, index=True)
     grade_name = Column(String(80), nullable=False)
     confidence = Column(Float, nullable=False)
-    class_probabilities = Column(JSON, nullable=False)  # Dict[str, float]
+    class_probabilities = Column(JSON, nullable=False)
     entropy = Column(Float, default=0.0)
     uncertainty_score = Column(Float, default=0.0)
     requires_manual_doctor_review = Column(Boolean, default=False)
@@ -318,14 +492,12 @@ class Prediction(Base):
         "Screening",
         back_populates="prediction",
         primaryjoin="Screening.record_id == Prediction.screening_id",
-        foreign_keys="[Prediction.screening_id]"
+        foreign_keys="[Prediction.screening_id]",
     )
 
 
 class AuditLog(Base):
-    """
-    Audit log for traceability and clinical regulatory governance.
-    """
+    """Audit log for traceability and clinical regulatory governance."""
     __tablename__ = "audit_logs"
 
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -338,8 +510,24 @@ class AuditLog(Base):
         "Screening",
         back_populates="audit_logs",
         primaryjoin="Screening.record_id == AuditLog.screening_id",
-        foreign_keys="[AuditLog.screening_id]"
+        foreign_keys="[AuditLog.screening_id]",
     )
+
+
+class ClinicDevice(Base):
+    """Registered clinic imaging hardware linked to doctor user accounts."""
+    __tablename__ = "clinic_devices"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    doctor_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    device_name = Column(String(120), nullable=False)
+    device_model = Column(String(120), nullable=False)
+    connection_type = Column(String(40), nullable=False, default="USB_LIVE_CAMERA")
+    device_api_key = Column(String(80), unique=True, nullable=False, index=True)
+    status = Column(String(20), nullable=False, default="ONLINE")
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, index=True)
+
+    doctor = relationship("User", backref="clinic_devices")
 
 
 # =====================================================================
@@ -348,15 +536,56 @@ class AuditLog(Base):
 
 class PatientCreate(BaseModel):
     full_name: str
-    age: int
+    age: int = Field(..., ge=0, le=125)
     gender: str
+    phone: Optional[str] = None
+    address_or_village: Optional[str] = None
+    diabetes_years: Optional[float] = Field(None, ge=0, le=100)
+    blood_sugar: Optional[Union[str, float]] = None
+    blood_pressure: Optional[str] = None
+    has_hypertension: bool = False
+    eye_symptoms: Optional[str] = None
+    prior_eye_treatment: Optional[str] = None
     diabetes_history: Optional[str] = "Type 2 Diabetes"
 
-class PatientResponse(PatientCreate):
+
+class PatientUpdate(BaseModel):
+    full_name: Optional[str] = None
+    age: Optional[int] = Field(None, ge=0, le=125)
+    gender: Optional[str] = None
+    phone: Optional[str] = None
+    address_or_village: Optional[str] = None
+    diabetes_years: Optional[float] = Field(None, ge=0, le=100)
+    blood_sugar: Optional[Union[str, float]] = None
+    blood_pressure: Optional[str] = None
+    has_hypertension: Optional[bool] = None
+    eye_symptoms: Optional[str] = None
+    prior_eye_treatment: Optional[str] = None
+    diabetes_history: Optional[str] = None
+
+
+class PatientResponse(BaseModel):
     id: Union[str, int]
+    patient_code: Optional[str] = None
+    full_name: str
+    age: int
+    gender: str
+    phone: Optional[str] = None
+    address_or_village: Optional[str] = None
+    diabetes_years: Optional[float] = None
+    blood_sugar: Optional[str] = None
+    blood_pressure: Optional[str] = None
+    has_hypertension: bool = False
+    eye_symptoms: Optional[str] = None
+    prior_eye_treatment: Optional[str] = None
+    diabetes_history: Optional[str] = "Type 2 Diabetes"
+    visit_count: Optional[int] = None
+    latest_visit_date: Optional[datetime] = None
     created_at: datetime
+
     class Config:
         from_attributes = True
+
 
 class IqaResult(BaseModel):
     passed: bool
@@ -367,6 +596,7 @@ class IqaResult(BaseModel):
     fov_score: float = 0.0
     feedback: str
     recapture_instructions: str
+
 
 class PredictionResponse(BaseModel):
     predicted_grade: int
@@ -386,6 +616,7 @@ class PredictionResponse(BaseModel):
     model_provenance: str
     is_verified_checkpoint: bool
 
+
 class LesionResponse(BaseModel):
     microaneurysm_count: int
     hemorrhage_count: int
@@ -396,6 +627,7 @@ class LesionResponse(BaseModel):
     method: str = "OPENCV_MORPHOLOGICAL_FALLBACK"
     is_verified_model: bool = False
 
+
 class DoctorReviewCreate(BaseModel):
     doctor_name: str
     doctor_license: Optional[str] = "MCI-REG-AI"
@@ -404,13 +636,16 @@ class DoctorReviewCreate(BaseModel):
     clinical_notes: Optional[str] = ""
     dataset_tag: Optional[str] = "Indore_Hub_Active_v1.1"
 
+
 class DoctorReviewResponse(DoctorReviewCreate):
     id: str
     was_overridden: bool
     reviewed_at: datetime
     dataset_tag: Optional[str] = "Indore_Hub_Active_v1.1"
+
     class Config:
         from_attributes = True
+
 
 class ActiveLearningLogResponse(BaseModel):
     id: str
@@ -424,16 +659,74 @@ class ActiveLearningLogResponse(BaseModel):
     uncertainty_score: Optional[float] = 0.0
     image_path: Optional[str] = None
     updated_at: datetime
+
     class Config:
         from_attributes = True
+
 
 class BilingualExplanation(BaseModel):
     en: str
     hi: str
 
+
+class RetinalScanSummary(BaseModel):
+    id: int
+    visit_id: int
+    eye_side: str
+    original_image_path: str
+    gradcam_image_path: Optional[str] = None
+    original_image_url: Optional[str] = None
+    gradcam_image_url: Optional[str] = None
+    image_quality_ok: bool
+    ai_icdr_grade: int
+    uncertainty_score: float
+    is_uncertain: bool
+    doctor_id: Optional[int] = None
+    doctor_override_grade: Optional[int] = None
+    doctor_notes: Optional[str] = None
+    recommended_action: Optional[str] = None
+    verified_at: Optional[datetime] = None
+    screening_record_id: Optional[str] = None
+
+    class Config:
+        from_attributes = True
+
+
+class VisitResponse(BaseModel):
+    id: int
+    patient_id: int
+    technician_id: Optional[int] = None
+    visit_date: datetime
+    priority_level: str
+    status: str
+    next_followup_date: Optional[date] = None
+    created_at: datetime
+    scans: List[RetinalScanSummary] = []
+
+    class Config:
+        from_attributes = True
+
+
+class ScanVerifyPayload(BaseModel):
+    doctor_override_grade: Optional[int] = Field(None, ge=0, le=4)
+    doctor_notes: str = Field(..., min_length=2)
+    recommended_action: Optional[str] = None
+    next_followup_date: Optional[Union[date, str]] = None
+    review_status: Optional[str] = None
+    doctor_contact_info: Optional[str] = None
+
+
 class ScreeningDetailResponse(BaseModel):
     id: str
+    record_id: Optional[str] = None
     patient: PatientResponse
+    visit_id: Optional[int] = None
+    scan_id: Optional[int] = None
+    priority_level: Optional[str] = None
+    next_followup_date: Optional[Union[date, str]] = None
+    recommended_action: Optional[str] = None
+    doctor_override_grade: Optional[int] = None
+    is_uncertain: bool = False
     eye_side: str
     raw_image_url: str
     preprocessed_image_url: Optional[str] = None
@@ -467,107 +760,12 @@ class ScreeningDetailResponse(BaseModel):
         from_attributes = True
 
 
-
-# =====================================================================
-# AUTHENTICATION & RBAC MODELS (User, Doctor)
-# =====================================================================
-
-class User(Base):
-    """
-    User account model for Authentication & RBAC in PostgreSQL / SQLite.
-    Roles: 'user' (Patient / Camp Worker) or 'doctor' (Ophthalmologist / Clinician)
-    """
-    __tablename__ = "users"
-
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    full_name = Column(String(120), nullable=False)
-    email = Column(String(120), unique=True, nullable=False, index=True)
-    hashed_password = Column(String(255), nullable=False)
-    role = Column(String(20), nullable=False, default="user")  # "user" or "doctor"
-    license_id = Column(String(60), nullable=True)
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, index=True)
-
-    # Legacy & backwards compatibility columns
-    username = Column(String(60), unique=True, nullable=True, index=True)
-    license_number = Column(String(60), nullable=True)
-    is_verified = Column(Boolean, default=True)
-
-    # Relationships
-    uploaded_screenings = relationship(
-        "Screening",
-        foreign_keys="[Screening.uploaded_by_id]",
-        back_populates="uploaded_by"
-    )
-    reviewed_screenings = relationship(
-        "Screening",
-        foreign_keys="[Screening.reviewed_by_doctor_id]",
-        back_populates="reviewed_by_doctor"
-    )
-
-    def __init__(self, **kwargs):
-        # Sync license_id and license_number
-        if "license_id" in kwargs and "license_number" not in kwargs:
-            kwargs["license_number"] = kwargs["license_id"]
-        elif "license_number" in kwargs and "license_id" not in kwargs:
-            kwargs["license_id"] = kwargs["license_number"]
-
-        if "name" in kwargs and "full_name" not in kwargs:
-            kwargs["full_name"] = kwargs["name"]
-
-        if "username" not in kwargs:
-            if "email" in kwargs and kwargs["email"]:
-                kwargs["username"] = kwargs["email"].split("@")[0]
-            elif "full_name" in kwargs:
-                kwargs["username"] = kwargs["full_name"].lower().replace(" ", "_")
-
-        # Allow id passed as int or auto-generated
-        if "id" in kwargs and isinstance(kwargs["id"], str) and not kwargs["id"].isdigit():
-            kwargs.pop("id")
-
-        super().__init__(**kwargs)
-
-    @property
-    def name(self):
-        return self.full_name
-
-    @property
-    def password_hash(self):
-        return self.hashed_password
-
-
-class ClinicDevice(Base):
-    """
-    clinic_devices table linked to the logged-in doctor:
-    - id (Integer, Primary Key, Index)
-    - doctor_id (Integer, Foreign Key -> users.id, ondelete="CASCADE")
-    - device_name (String — e.g., "Clinic Room 1 Fundus Cam")
-    - device_model (String — e.g., "Topcon TRC-NW400 / USB Retinal Adapter")
-    - connection_type (String: "USB_LIVE_CAMERA" or "NETWORK_API_PUSH")
-    - device_api_key (String, Unique — auto-generated secure token for network machines)
-    - status (String: "ONLINE" or "OFFLINE", default "ONLINE")
-    - created_at (DateTime with timezone, default UTC now)
-    """
-    __tablename__ = "clinic_devices"
-
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    doctor_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    device_name = Column(String(120), nullable=False)
-    device_model = Column(String(120), nullable=False)
-    connection_type = Column(String(40), nullable=False, default="USB_LIVE_CAMERA")
-    device_api_key = Column(String(80), unique=True, nullable=False, index=True)
-    status = Column(String(20), nullable=False, default="ONLINE")
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, index=True)
-
-    doctor = relationship("User", backref="clinic_devices")
-
-
 class UserRegisterRequest(BaseModel):
     full_name: str
     email: str
     password: str
-    role: str = "user"
+    role: str = "technician"
     license_id: Optional[str] = None
-    # Compatibility
     username: Optional[str] = None
     license_number: Optional[str] = None
 

@@ -1,29 +1,69 @@
-version: '3.8'
-
 services:
   # =========================================================================
-  # PostgreSQL Real Database Container for NETRA X Retinal Screening System
+  # PostgreSQL 16 Persistent Database Container for NETRA X Clinic Workflow
   # =========================================================================
-  postgres:
-    image: postgres:15-alpine
+  db:
+    image: postgres:16-alpine
     container_name: netra_postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: retinal_screening_db
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-netrax_db}
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d retinal_screening_db"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-netrax_db}"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+    networks:
+      - netrax_net
 
   # =========================================================================
-  # Optional: pgAdmin 4 Web GUI to visually inspect tables & data
+  # FastAPI Diagnostic & Clinic Workflow Backend Container
+  # =========================================================================
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: netra_backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/netrax_db
+      REQUIRE_POSTGRES: "true"
+      PYTHONPATH: /app/backend
+      HOST: 0.0.0.0
+      PORT: 8000
+      DEVICE: cpu
+      S3_BUCKET_NAME: netra-x
+      AWS_S3_BUCKET: netra-x
+      AWS_REGION: ap-southeast-2
+      S3_MODEL_KEY: best_model.pth
+      SECRET_KEY: ${SECRET_KEY:-netra_x_clinical_production_secret_key_2026_super_secure}
+      ALGORITHM: HS256
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend/uploads:/app/backend/uploads
+      - ./backend/reports:/app/backend/reports
+      - ./backend/exports:/app/backend/exports
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health/db"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - netrax_net
+
+  # =========================================================================
+  # pgAdmin 4 Web GUI to Visually Inspect Tables & Rows
   # Access at http://localhost:5050 (Email: admin@netrax.com / Pass: admin)
   # =========================================================================
   pgadmin:
@@ -36,8 +76,15 @@ services:
     ports:
       - "5050:80"
     depends_on:
-      - postgres
+      db:
+        condition: service_healthy
+    networks:
+      - netrax_net
 
 volumes:
   postgres_data:
     driver: local
+
+networks:
+  netrax_net:
+    driver: bridge

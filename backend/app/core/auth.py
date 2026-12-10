@@ -206,10 +206,10 @@ def require_doctor(
     current_user: User = Depends(get_current_user)
 ) -> User:
     """
-    FastAPI dependency requiring 'doctor' role for clinical sign-off and review.
+    FastAPI dependency requiring 'doctor' (or 'admin') role for clinical sign-off and verification.
     Raises HTTP 403 Forbidden if user is not a verified clinician.
     """
-    if not current_user or current_user.role.lower() != "doctor":
+    if not current_user or (current_user.role or "").lower() not in {"doctor", "clinician", "admin"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access restricted to verified ophthalmologists/doctors."
@@ -219,9 +219,11 @@ def require_doctor(
 
 def seed_default_users(db: Session):
     """
-    Ensures default benchmark demonstration accounts exist in the database:
-    1. 'doctor@netrax.ai' (Doctor role) - Dr. Rajesh Verma, MD (MCI-48921)
-    2. 'user@netrax.ai'   (User role)   - Aarav Sharma (Standard Screening User)
+    Ensures default clinic demonstration accounts exist in the database:
+    1. 'doctor@netrax.ai'     (Doctor)     - Dr. Rajesh Verma, MD (MCI-48921)
+    2. 'user@netrax.ai'       (User)       - Aarav Sharma (Standard Screening User)
+    3. 'technician@netrax.ai' (technician) - Clinic Camp Technician
+    4. 'admin@netrax.ai'      (admin)      - NETRA X Clinic Administrator
     """
     try:
         doctor_exists = db.query(User).filter(
@@ -231,7 +233,7 @@ def seed_default_users(db: Session):
             default_doctor = User(
                 username="doctor",
                 email="doctor@netrax.ai",
-                hashed_password=hash_password("doctor123"),
+                password_hash=hash_password("doctor123"),
                 full_name="Dr. Rajesh Verma, MD",
                 role="Doctor",
                 license_id="MCI-48921",
@@ -247,7 +249,7 @@ def seed_default_users(db: Session):
             default_user = User(
                 username="user",
                 email="user@netrax.ai",
-                hashed_password=hash_password("user123"),
+                password_hash=hash_password("user123"),
                 full_name="Aarav Sharma",
                 role="User",
                 license_id=None,
@@ -255,6 +257,38 @@ def seed_default_users(db: Session):
                 is_verified=True
             )
             db.add(default_user)
+
+        tech_exists = db.query(User).filter(
+            (User.username == "technician") | (User.email == "technician@netrax.ai")
+        ).first()
+        if not tech_exists:
+            default_tech = User(
+                username="technician",
+                email="technician@netrax.ai",
+                password_hash=hash_password("tech123"),
+                full_name="Clinic Technician Priya",
+                role="technician",
+                license_id=None,
+                license_number=None,
+                is_verified=True
+            )
+            db.add(default_tech)
+
+        admin_exists = db.query(User).filter(
+            (User.username == "admin") | (User.email == "admin@netrax.ai")
+        ).first()
+        if not admin_exists:
+            default_admin = User(
+                username="admin",
+                email="admin@netrax.ai",
+                password_hash=hash_password("admin123"),
+                full_name="NETRA X Clinic Admin",
+                role="admin",
+                license_id=None,
+                license_number=None,
+                is_verified=True
+            )
+            db.add(default_admin)
 
         db.commit()
     except Exception as e:

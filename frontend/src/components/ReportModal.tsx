@@ -12,7 +12,10 @@ interface ReportModalProps {
 
 export const ReportModal: React.FC<ReportModalProps> = ({ screening, lang, onClose }) => {
   const t = translations[lang];
-  const pdfUrl = resolveAssetUrl(`/api/v1/screenings/${screening.id}/report.pdf`) || `/api/v1/screenings/${screening.id}/report.pdf`;
+  const reportEndpoint = screening.visit_id
+    ? `/api/visits/${screening.visit_id}/report.pdf`
+    : `/api/v1/screenings/${screening.id}/report.pdf`;
+  const pdfUrl = resolveAssetUrl(reportEndpoint) || reportEndpoint;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#04070d]/85 backdrop-blur-xl pop-in">

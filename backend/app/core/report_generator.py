@@ -15,17 +15,28 @@ from reportlab.pdfbase.ttfonts import TTFont
 from app.config import REPORT_DIR
 from app.core.triage import get_triage_info, get_iqa_rejection_triage
 
-# Register Unicode fonts for Devanagari Hindi if available on system
+# Register Unicode fonts for Devanagari Hindi across Windows & Linux Docker containers
 HINDI_FONT = "Helvetica"
 HINDI_FONT_BOLD = "Helvetica-Bold"
 
 try:
-    nirmala_path = Path("C:/Windows/Fonts/Nirmala.ttc")
-    if nirmala_path.exists():
-        pdfmetrics.registerFont(TTFont("Nirmala", str(nirmala_path), subfontIndex=0))
-        HINDI_FONT = "Nirmala"
-        HINDI_FONT_BOLD = "Nirmala"
-    elif Path("C:/Windows/Fonts/arial.ttf").exists():
+    font_candidates = [
+        ("Nirmala", Path("C:/Windows/Fonts/Nirmala.ttc"), 0),
+        ("NotoDeva", Path("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"), None),
+        ("DejaVuSans", Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"), None),
+    ]
+    loaded = False
+    for fname, fpath, sub_idx in font_candidates:
+        if fpath.exists():
+            if sub_idx is not None:
+                pdfmetrics.registerFont(TTFont(fname, str(fpath), subfontIndex=sub_idx))
+            else:
+                pdfmetrics.registerFont(TTFont(fname, str(fpath)))
+            HINDI_FONT = fname
+            HINDI_FONT_BOLD = fname
+            loaded = True
+            break
+    if not loaded and Path("C:/Windows/Fonts/arial.ttf").exists():
         pdfmetrics.registerFont(TTFont("Arial", "C:/Windows/Fonts/arial.ttf"))
         pdfmetrics.registerFont(TTFont("Arial-Bold", "C:/Windows/Fonts/arialbd.ttf"))
         HINDI_FONT = "Arial"
@@ -181,25 +192,78 @@ class PDFReportGenerator:
         elements.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#0D9488"), spaceAfter=8))
 
         # =====================================================================
-        # 2. PATIENT DEMOGRAPHICS & CLINICAL CONTEXT
+        # 2. PATIENT DEMOGRAPHICS & CLINICAL CONTEXT (Pulled Live from PostgreSQL)
         # =====================================================================
         patient = screening_data.get("patient") or {}
         iqa = screening_data.get("iqa") or {}
         iqa_passed = bool(iqa.get("passed", False))
 
+        visit_id_val = screening_data.get("visit_id")
+        visit_scans_rows = []
+        next_followup_val = screening_data.get("next_followup_date")
+        if db is not None and visit_id_val:
+            try:
+                from app.models import Visit, RetinalScan, Patient as PatientORM
+                visit_obj = db.query(Visit).filter(Visit.id == int(visit_id_val)).first()
+                if visit_obj:
+                    if visit_obj.next_followup_date:
+                        next_followup_val = visit_obj.next_followup_date.isoformat()
+                    if visit_obj.patient:
+                        p_orm = visit_obj.patient
+                        patient = {
+                            **patient,
+                            "patient_code": p_orm.patient_code,
+                            "full_name": p_orm.full_name,
+                            "age": p_orm.age,
+                            "gender": p_orm.gender,
+                            "phone": p_orm.phone,
+                            "address_or_village": p_orm.address_or_village,
+                            "diabetes_years": p_orm.diabetes_years,
+                            "blood_sugar": p_orm.blood_sugar,
+                            "blood_pressure": p_orm.blood_pressure,
+                            "has_hypertension": p_orm.has_hypertension,
+                            "eye_symptoms": p_orm.eye_symptoms,
+                            "prior_eye_treatment": p_orm.prior_eye_treatment,
+                            "diabetes_history": p_orm.diabetes_history,
+                        }
+                    visit_scans_rows = sorted(
+                        visit_obj.retinal_scans or [],
+                        key=lambda sc: (0 if sc.eye_side == "OD" else 1, sc.id),
+                    )
+            except Exception as db_pull_err:
+                print(f"PDF report DB context notice: {db_pull_err}")
+
+        patient_code_txt = patient.get("patient_code") or "N/A"
+        phone_txt = patient.get("phone") or screening_data.get("patient_phone") or "Not provided"
+        village_txt = patient.get("address_or_village") or "Not specified"
+        diab_yrs_txt = f"{patient['diabetes_years']} yrs" if patient.get("diabetes_years") is not None else (patient.get("diabetes_history") or "Not specified")
+        vitals_parts = []
+        if patient.get("blood_sugar"):
+            vitals_parts.append(f"Sugar: {patient['blood_sugar']}")
+        if patient.get("blood_pressure"):
+            vitals_parts.append(f"BP: {patient['blood_pressure']}")
+        if patient.get("has_hypertension"):
+            vitals_parts.append("HTN: Yes")
+        vitals_txt = " | ".join(vitals_parts) if vitals_parts else "Not recorded"
+
         patient_data = [
             [
+                Paragraph(f"<b>Patient Code:</b> {patient_code_txt}", body_style),
                 Paragraph(f"<b>Patient Name:</b> {patient.get('full_name', 'Anonymous')}", body_style),
-                Paragraph(f"<b>Age / Sex:</b> {patient.get('age', 'N/A')} yrs / {patient.get('gender', 'N/A')}", body_style),
-                Paragraph(f"<b>Eye Evaluated:</b> {screening_data.get('eye_side', 'RIGHT')} Eye", body_style)
+                Paragraph(f"<b>Age / Sex:</b> {patient.get('age', 'N/A')} yrs / {patient.get('gender', 'N/A')}", body_style)
             ],
             [
-                Paragraph(f"<b>Diabetes History:</b> {patient.get('diabetes_history', 'Type 2 Diabetes')}", body_style),
-                Paragraph(f"<b>IQA Quality Gate:</b> {'PASSED' if iqa_passed else 'REJECTED — RETAKE'}", body_style),
-                Paragraph(f"<b>Sharpness / Luminance:</b> {iqa.get('blur_score', 0):.1f} / {iqa.get('illumination_score', 0):.1f}", body_style)
+                Paragraph(f"<b>Phone:</b> {phone_txt}", body_style),
+                Paragraph(f"<b>Village / Address:</b> {village_txt}", body_style),
+                Paragraph(f"<b>Eye Evaluated:</b> {screening_data.get('eye_side', 'RIGHT')}", body_style)
+            ],
+            [
+                Paragraph(f"<b>Diabetes History:</b> {diab_yrs_txt}", body_style),
+                Paragraph(f"<b>Vitals:</b> {vitals_txt}", body_style),
+                Paragraph(f"<b>IQA Gate:</b> {'PASSED' if iqa_passed else 'RETAKE'} ({iqa.get('blur_score', 0):.1f})", body_style)
             ]
         ]
-        patient_table = Table(patient_data, colWidths=[200, 175, 175])
+        patient_table = Table(patient_data, colWidths=[175, 195, 180])
         patient_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
             ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
@@ -411,7 +475,7 @@ class PDFReportGenerator:
         else:
             doc_grade = "Unconfirmed"
 
-        stamp_status = "VERIFIED & SIGNED" if (screening_data.get("approval_status") == "CLINICIAN_SIGNED_OFF" or screening_data.get("review_status") in ("REVIEWED", "URGENT_FOLLOWUP")) else "PENDING REVIEW"
+        stamp_status = "VERIFIED & SIGNED" if (screening_data.get("approval_status") == "CLINICIAN_SIGNED_OFF" or screening_data.get("review_status") in ("REVIEWED", "URGENT_FOLLOWUP") or any(sc.verified_at for sc in visit_scans_rows)) else "PENDING REVIEW"
         reviewed_time_str = screening_data.get("reviewed_at") or (doctor.get("reviewed_at") if doctor else "N/A")
         if reviewed_time_str and "T" in str(reviewed_time_str):
             try:
@@ -420,6 +484,46 @@ class PDFReportGenerator:
             except Exception:
                 pass
 
+        recommended_action_txt = screening_data.get("recommended_action") or (doctor.get("referral_recommendation") if doctor else None) or triage.get("action_en", "")
+        followup_txt = str(next_followup_val) if next_followup_val else triage.get("next_interval", "As advised")
+
+        # Include OD / OS Visit Eye Scan Breakdown pulled directly from PostgreSQL retinal_scans
+        if visit_scans_rows:
+            eye_rows = [[
+                Paragraph("<b>Eye</b>", bold_style),
+                Paragraph("<b>AI ICDR Grade</b>", bold_style),
+                Paragraph("<b>Doctor Verified Grade</b>", bold_style),
+                Paragraph("<b>Uncertainty / Notes</b>", bold_style),
+            ]]
+            for sc in visit_scans_rows:
+                ai_lbl = f"Grade {sc.ai_icdr_grade} ({get_triage_info(sc.ai_icdr_grade)['grade_code']})"
+                ver_lbl = (
+                    f"Grade {sc.doctor_override_grade} {'(Overridden)' if sc.doctor_override_grade != sc.ai_icdr_grade else '(Confirmed)'}"
+                    if sc.doctor_override_grade is not None
+                    else ("Verified" if sc.verified_at else "Pending Doctor Review")
+                )
+                note_lbl = f"Entropy: {sc.uncertainty_score:.3f}" + (f" • {sc.doctor_notes}" if sc.doctor_notes else "")
+                eye_rows.append([
+                    Paragraph(f"<b>{sc.eye_side}</b>", body_style),
+                    Paragraph(ai_lbl, body_style),
+                    Paragraph(ver_lbl, body_style),
+                    Paragraph(note_lbl, body_style),
+                ])
+            eyes_table = Table(eye_rows, colWidths=[45, 130, 145, 230])
+            eyes_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor("#F8FAFC")),
+                ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
+                ('TOPPADDING', (0, 0), (-1, -1), 3),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+                ('LEFTPADDING', (0, 0), (-1, -1), 5),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 5),
+            ]))
+            elements.append(Paragraph("Clinic Visit — Both Eyes (OD / OS) Screening Summary", section_heading))
+            elements.append(eyes_table)
+            elements.append(Spacer(1, 6))
+
         doc_table = Table([
             [
                 Paragraph(f"<b>Reviewing Clinician:</b> {doc_name}", body_style),
@@ -427,11 +531,11 @@ class PDFReportGenerator:
                 Paragraph(f"<b>Digital Stamp:</b> <font color='{'#059669' if stamp_status == 'VERIFIED & SIGNED' else '#D97706'}'><b>✓ {stamp_status}</b></font>", body_style)
             ],
             [
-                Paragraph(f"<b>Clinical Suggestion / Rx:</b> {doc_notes}", body_style),
-                Paragraph(f"<b>License ID:</b> {doctor.get('doctor_license', 'MCI-CLINICAL') if doctor else 'MCI-CLINICAL'}", body_style),
-                Paragraph(f"<b>Timestamp:</b> {reviewed_time_str}", body_style)
+                Paragraph(f"<b>Doctor Clinical Notes:</b> {doc_notes}", body_style),
+                Paragraph(f"<b>Recommended Action:</b> {recommended_action_txt}", body_style),
+                Paragraph(f"<b>Follow-Up Date:</b> {followup_txt}<br/><b>Verified At:</b> {reviewed_time_str}", body_style)
             ]
-        ], colWidths=[210, 190, 150])
+        ], colWidths=[200, 195, 155])
         doc_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
             ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor("#0D9488") if stamp_status == "VERIFIED & SIGNED" else colors.HexColor("#CBD5E1")),
@@ -456,4 +560,37 @@ class PDFReportGenerator:
 
         doc.build(elements)
         return str(pdf_path)
+
+    @classmethod
+    def generate_visit_report(
+        cls,
+        visit_id: int,
+        output_filename: Optional[str] = None,
+        db=None
+    ) -> str:
+        """Generates printable OD/OS clinic report directly from a Visit ID in PostgreSQL."""
+        from app.database import SessionLocal
+        from app.models import Screening
+        from app.services.screening_service import ScreeningService
+
+        own_db = db is None
+        session = SessionLocal() if own_db else db
+        try:
+            screening = (
+                session.query(Screening)
+                .filter(Screening.visit_id == int(visit_id))
+                .order_by(Screening.created_at.desc())
+                .first()
+            )
+            if not screening:
+                raise ValueError(f"No screening data found for visit {visit_id}.")
+            data = ScreeningService.get_screening_dict(session, screening.record_id)
+            return cls.generate_report(
+                data,
+                output_filename=output_filename or f"NETRA_X_Visit_{visit_id}_Report.pdf",
+                db=session,
+            )
+        finally:
+            if own_db:
+                session.close()
 

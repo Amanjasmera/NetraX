@@ -18,6 +18,8 @@ from app.api.routes_doctor import router as doctor_router
 from app.api.routes_doctor_portal import router as doctor_portal_router
 from app.api.routes_health import router as health_router, health_check
 from app.api.routes_auth import router as auth_router
+from app.api.routes_patients import router as patients_router
+from app.api.routes_scans import router as scans_router
 from app.routers.reviews import router as reviews_router
 
 # Ensure database tables are initialized even if imported without lifespan (e.g., unit tests)
@@ -50,6 +52,10 @@ app.add_middleware(
 # Include API routers under /api and /api/v1 prefixes
 app.include_router(screenings_router, prefix="/api")
 app.include_router(screenings_router, prefix="/api/v1")
+app.include_router(patients_router, prefix="/api")
+app.include_router(patients_router, prefix="/api/v1")
+app.include_router(scans_router, prefix="/api")
+app.include_router(scans_router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api")
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(doctor_portal_router, prefix="/api")

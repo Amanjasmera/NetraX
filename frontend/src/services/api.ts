@@ -12,14 +12,18 @@ import {
   DoctorReviewActionPayload,
   DoctorStats,
   DoctorQueueItem,
-  ClinicDevice
+  ClinicDevice,
+  Patient,
+  ScanVerifyPayload
 } from '../types';
 
+const useSameOrigin = (import.meta.env.VITE_SAME_ORIGIN || '').trim().toLowerCase() === 'true';
 const rawEnvUrl = (import.meta.env.VITE_API_URL || '').trim();
 const cleanEnvUrl = rawEnvUrl && rawEnvUrl !== 'undefined' && rawEnvUrl !== 'null' ? rawEnvUrl : '';
-export const BACKEND_URL = (
-  cleanEnvUrl || 'https://ai-manthan-ps14.onrender.com'
-).replace(/\/$/, '');
+export const BACKEND_URL = useSameOrigin
+  ? ''
+  : (cleanEnvUrl || 'https://ai-manthan-ps14.onrender.com').replace(/\/$/, '');
+export const API_ROOT = BACKEND_URL ? `${BACKEND_URL}/api` : '/api';
 export const API_BASE = BACKEND_URL ? `${BACKEND_URL}/api/v1` : '/api/v1';
 
 async function safeFetch(input: string, init?: RequestInit): Promise<Response> {
@@ -288,6 +292,97 @@ export async function getSystemHealth(): Promise<SystemHealth> {
   const res = await fetch(`${API_BASE}/health`);
   if (!res.ok) {
     throw new Error('Health check failed');
+  }
+  return res.json();
+}
+
+export async function getDatabaseHealth(): Promise<{ status: string; connected: boolean; database: string; total_patients: number }> {
+  const res = await safeFetch(`${API_ROOT}/health/db`);
+  if (!res.ok) {
+    throw new Error('Database health check failed');
+  }
+  return res.json();
+}
+
+// =====================================================================
+// CLINIC PATIENTS & VISIT VERIFICATION APIS (PostgreSQL)
+// =====================================================================
+
+export interface PatientCreatePayload {
+  full_name: string;
+  age: number;
+  gender: string;
+  phone?: string;
+  address_or_village?: string;
+  diabetes_years?: number | null;
+  blood_sugar?: string | null;
+  blood_pressure?: string | null;
+  has_hypertension?: boolean;
+  eye_symptoms?: string | null;
+  prior_eye_treatment?: string | null;
+  diabetes_history?: string | null;
+}
+
+export async function searchPatientsByPhone(phone: string): Promise<Patient[]> {
+  const trimmed = phone.trim();
+  if (!trimmed) return [];
+  const res = await safeFetch(`${API_ROOT}/patients?phone=${encodeURIComponent(trimmed)}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to search patients by phone.');
+  }
+  return res.json();
+}
+
+export async function createPatientRecord(payload: PatientCreatePayload): Promise<Patient> {
+  const res = await safeFetch(`${API_ROOT}/patients`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getAuthHeaders(),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to register patient in database.');
+  }
+  return res.json();
+}
+
+export async function updatePatientRecord(patientId: number | string, payload: Partial<PatientCreatePayload>): Promise<Patient> {
+  const res = await safeFetch(`${API_ROOT}/patients/${patientId}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getAuthHeaders(),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to update patient record.');
+  }
+  return res.json();
+}
+
+export async function verifyRetinalScan(scanId: number, payload: ScanVerifyPayload): Promise<any> {
+  const res = await safeFetch(`${API_ROOT}/scans/${scanId}/verify`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getAuthHeaders(),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    if (res.status === 403) {
+      throw new Error('Access restricted: Only verified doctors can submit clinical verification.');
+    }
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'Failed to verify scan in PostgreSQL.');
   }
   return res.json();
 }

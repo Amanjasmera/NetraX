@@ -7,7 +7,17 @@ from sqlalchemy.orm import Session
 from sqlalchemy import cast, String as SqlString, or_
 
 from app.config import UPLOAD_DIR
-from app.models import Patient, Screening, Prediction, Lesion, AuditLog, DoctorReview, ActiveLearningLog
+from app.models import (
+    Patient,
+    Visit,
+    RetinalScan,
+    Screening,
+    Prediction,
+    Lesion,
+    AuditLog,
+    DoctorReview,
+    ActiveLearningLog,
+)
 from app.core.iqa import ImageQualityAssessor
 from app.core.preprocessor import RetinalPreprocessor
 from app.core.classifier import DiabeticRetinopathyClassifier, ModelStatus
@@ -16,6 +26,31 @@ from app.core.gradcam import generate_gradcam_visuals
 from app.core.lesion_detector import MicrovasculatureLesionDetector
 from app.core.triage import get_triage_info, get_iqa_rejection_triage
 from app.core.report_generator import PDFReportGenerator
+
+
+def _normalize_eye_code(eye_side: Optional[str]) -> str:
+    raw = (eye_side or "OD").upper()
+    if raw in ("LEFT", "OS", "L") or "LEFT" in raw or "(OS)" in raw:
+        return "OS"
+    return "OD"
+
+
+def _compute_visit_priority(scans: list[RetinalScan]) -> str:
+    if not scans:
+        return "normal"
+    effective_grades = [
+        (s.doctor_override_grade if s.doctor_override_grade is not None else s.ai_icdr_grade)
+        for s in scans
+    ]
+    max_grade = max(effective_grades)
+    if max_grade >= 3:
+        return "high"
+    if any(bool(s.is_uncertain) for s in scans):
+        return "uncertain"
+    if max_grade == 2:
+        return "moderate"
+    return "normal"
+
 
 class ScreeningService:
     def __init__(self):
@@ -34,7 +69,15 @@ class ScreeningService:
         symptoms: Optional[str] = None,
         uploaded_by_id: Optional[int] = None,
         patient_phone: Optional[str] = None,
-        patient_email: Optional[str] = None
+        patient_email: Optional[str] = None,
+        patient_id: Optional[int] = None,
+        visit_id: Optional[int] = None,
+        address_or_village: Optional[str] = None,
+        diabetes_years: Optional[float] = None,
+        blood_sugar: Optional[str] = None,
+        blood_pressure: Optional[str] = None,
+        has_hypertension: bool = False,
+        prior_eye_treatment: Optional[str] = None,
     ) -> Dict[str, Any]:
         screening_id = str(uuid.uuid4())
 
@@ -52,16 +95,53 @@ class ScreeningService:
         # 3. Image Quality Assessment (IQA Gate)
         iqa = ImageQualityAssessor.assess_image(img_bgr)
 
-        # 4. Create patient record in PostgreSQL
-        patient = Patient(
-            name=patient_name,
-            full_name=patient_name,
-            age=age,
-            gender=gender,
-            diabetes_history=diabetes_history,
-            symptoms=symptoms
-        )
-        db.add(patient)
+        # 4. Resolve existing clinic Patient or create a new patient record in PostgreSQL
+        clean_phone = (patient_phone.strip() or None) if isinstance(patient_phone, str) else None
+        clean_email = (patient_email.strip() or None) if isinstance(patient_email, str) else None
+        patient = None
+        if patient_id is not None:
+            patient = db.query(Patient).filter(Patient.id == int(patient_id)).first()
+            if patient:
+                if patient_name and patient_name.strip():
+                    patient.full_name = patient_name.strip()
+                if age is not None:
+                    patient.age = age
+                if gender:
+                    patient.gender = gender
+                if clean_phone:
+                    patient.phone = clean_phone
+                if address_or_village and address_or_village.strip():
+                    patient.address_or_village = address_or_village.strip()
+                if diabetes_years is not None:
+                    patient.diabetes_years = diabetes_years
+                if blood_sugar and str(blood_sugar).strip():
+                    patient.blood_sugar = str(blood_sugar).strip()
+                if blood_pressure and blood_pressure.strip():
+                    patient.blood_pressure = blood_pressure.strip()
+                patient.has_hypertension = bool(has_hypertension or patient.has_hypertension)
+                if symptoms and symptoms.strip():
+                    patient.eye_symptoms = symptoms.strip()
+                if prior_eye_treatment and prior_eye_treatment.strip():
+                    patient.prior_eye_treatment = prior_eye_treatment.strip()
+                if diabetes_history and diabetes_history != "Not specified":
+                    patient.diabetes_history = diabetes_history
+
+        if patient is None:
+            patient = Patient(
+                full_name=patient_name.strip() if patient_name else "Patient",
+                age=age,
+                gender=gender,
+                phone=clean_phone,
+                address_or_village=address_or_village.strip() if address_or_village else None,
+                diabetes_years=diabetes_years,
+                blood_sugar=str(blood_sugar).strip() if blood_sugar and str(blood_sugar).strip() else None,
+                blood_pressure=blood_pressure.strip() if blood_pressure else None,
+                has_hypertension=bool(has_hypertension),
+                eye_symptoms=symptoms.strip() if symptoms else None,
+                prior_eye_treatment=prior_eye_treatment.strip() if prior_eye_treatment else None,
+                diabetes_history=diabetes_history,
+            )
+            db.add(patient)
         db.flush()
 
         prep_filename = f"{screening_id}_prep.jpg"
@@ -136,19 +216,49 @@ class ScreeningService:
         else:
             screening_status = "ANALYZED"
 
-        # Persist Screening Record to PostgreSQL
+        # Persist Visit & RetinalScan in normalized PostgreSQL clinic tables
+        eye_code = _normalize_eye_code(eye_side)
         raw_url = f"/api/v1/files/{raw_filename}"
         prep_url = f"/api/v1/files/{prep_filename}"
         heatmap_url = f"/api/v1/files/{gradcam_filename}"
-        normalized_eye = "Right Eye (OD)" if eye_side in ("RIGHT", "Right Eye (OD)") else "Left Eye (OS)"
+        normalized_eye = "Right Eye (OD)" if eye_code == "OD" else "Left Eye (OS)"
         approval_status = "MANUAL_REVIEW_REQUIRED" if requires_manual_doctor_review else "AUTO_APPROVED"
 
-        clean_phone = (patient_phone.strip() or None) if isinstance(patient_phone, str) else None
-        clean_email = (patient_email.strip() or None) if isinstance(patient_email, str) else None
+        visit = None
+        if visit_id is not None:
+            visit = db.query(Visit).filter(Visit.id == int(visit_id), Visit.patient_id == patient.id).first()
+
+        if visit is None:
+            visit = Visit(
+                patient_id=patient.id,
+                technician_id=uploaded_by_id,
+                priority_level="normal",
+                status="pending_review",
+            )
+            db.add(visit)
+            db.flush()
+
+        retinal_scan = RetinalScan(
+            visit_id=visit.id,
+            eye_side=eye_code,
+            original_image_path=str(raw_path),
+            gradcam_image_path=str(gradcam_path),
+            image_quality_ok=True,
+            ai_icdr_grade=grade,
+            uncertainty_score=uncertainty_score,
+            is_uncertain=requires_manual_doctor_review,
+        )
+        db.add(retinal_scan)
+        db.flush()
+
+        visit.priority_level = _compute_visit_priority(list(visit.retinal_scans) + [retinal_scan])
+        visit.status = "pending_review"
 
         screening = Screening(
             record_id=screening_id,
             patient_id=patient.id,
+            visit_id=visit.id,
+            retinal_scan_id=retinal_scan.id,
             eye_side=normalized_eye,
             icdr_grade=grade,
             stage_label=prediction_result["grade_name"],
@@ -275,6 +385,8 @@ class ScreeningService:
         pred = screening.prediction
         lesions = screening.lesion
         doctor = screening.doctor_review
+        scan = screening.retinal_scan
+        visit = screening.visit
 
         # Resolve clinical triage & risk
         if not screening.iqa_passed:
@@ -284,7 +396,12 @@ class ScreeningService:
                 recapture_instructions=screening.recapture_instructions or ""
             )
         else:
-            current_grade = doctor.confirmed_grade if doctor else (screening.predicted_grade if screening.predicted_grade is not None else (screening.icdr_grade or 0))
+            override_grade = scan.doctor_override_grade if scan and scan.doctor_override_grade is not None else None
+            current_grade = (
+                override_grade
+                if override_grade is not None
+                else (doctor.confirmed_grade if doctor else (screening.predicted_grade if screening.predicted_grade is not None else (screening.icdr_grade or 0)))
+            )
             triage = get_triage_info(current_grade)
 
         systemic_risk = screening.systemic_risk or triage["systemic_risk"]
@@ -296,14 +413,30 @@ class ScreeningService:
             "id": record_uuid,
             "record_id": record_uuid,
             "patient_id": p.id if p else None,
+            "visit_id": screening.visit_id or (visit.id if visit else None),
+            "scan_id": screening.retinal_scan_id or (scan.id if scan else None),
+            "priority_level": visit.priority_level if visit else None,
+            "next_followup_date": visit.next_followup_date.isoformat() if visit and visit.next_followup_date else None,
+            "recommended_action": scan.recommended_action if scan else None,
+            "doctor_override_grade": scan.doctor_override_grade if scan else None,
+            "is_uncertain": bool(scan.is_uncertain) if scan else bool(screening.requires_manual_doctor_review),
             "patient": {
                 "id": p.id,
-                "name": p.name or p.full_name,
-                "full_name": p.full_name or p.name,
+                "patient_code": p.patient_code,
+                "name": p.full_name,
+                "full_name": p.full_name,
                 "age": p.age,
                 "gender": p.gender,
+                "phone": p.phone,
+                "address_or_village": p.address_or_village,
+                "diabetes_years": p.diabetes_years,
+                "blood_sugar": p.blood_sugar,
+                "blood_pressure": p.blood_pressure,
+                "has_hypertension": bool(p.has_hypertension),
+                "eye_symptoms": p.eye_symptoms,
+                "prior_eye_treatment": p.prior_eye_treatment,
                 "diabetes_history": p.diabetes_history,
-                "symptoms": p.symptoms,
+                "symptoms": p.eye_symptoms,
                 "created_at": p.created_at.isoformat() if p.created_at else None
             } if p else None,
             "eye_side": screening.eye_side,

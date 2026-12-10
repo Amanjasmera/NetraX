@@ -55,7 +55,7 @@ def test_sqlite_schema_and_views(db_session):
     user_cols = {row[1] for row in db_session.execute(text("PRAGMA table_info(users)")).fetchall()}
     assert "is_verified" in user_cols
     assert "role" in user_cols
-    assert "hashed_password" in user_cols
+    assert "password_hash" in user_cols
 
     # Check screenings table columns
     screening_cols = {row[1] for row in db_session.execute(text("PRAGMA table_info(screenings)")).fetchall()}

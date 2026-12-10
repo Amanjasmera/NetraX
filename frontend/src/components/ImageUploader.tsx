@@ -27,6 +27,7 @@ interface ImageUploaderProps {
   onAnalyze: (formData: FormData) => void;
   isLoading: boolean;
   onEditPatient: () => void;
+  onEyeSideChange?: (side: 'RIGHT' | 'LEFT') => void;
 }
 
 const SCAN_STAGES_EN = [
@@ -47,9 +48,11 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
   onAnalyze,
   isLoading,
   onEditPatient,
+  onEyeSideChange,
 }) => {
   const t = translations[lang];
 
+  const [eyeSide, setEyeSide] = useState<'RIGHT' | 'LEFT'>(patient.eyeSide || 'RIGHT');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [iqaChecking, setIqaChecking] = useState(false);
@@ -57,6 +60,10 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
   const [scanStageIndex, setScanStageIndex] = useState(0);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setEyeSide(patient.eyeSide || 'RIGHT');
+  }, [patient.eyeSide]);
 
   // Cycle scan stages during loading animation
   useEffect(() => {
@@ -117,7 +124,31 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
     if (patient.email?.trim()) {
       formData.append('patient_email', patient.email.trim());
     }
-    formData.append('eye_side', patient.eyeSide);
+    if (patient.patientId) {
+      formData.append('patient_id', String(patient.patientId));
+    }
+    if (patient.visitId) {
+      formData.append('visit_id', String(patient.visitId));
+    }
+    if (patient.addressOrVillage?.trim()) {
+      formData.append('address_or_village', patient.addressOrVillage.trim());
+    }
+    if (patient.diabetesYears !== null && patient.diabetesYears !== undefined) {
+      formData.append('diabetes_years', String(patient.diabetesYears));
+    }
+    if (patient.bloodSugar?.trim()) {
+      formData.append('blood_sugar', patient.bloodSugar.trim());
+    }
+    if (patient.bloodPressure?.trim()) {
+      formData.append('blood_pressure', patient.bloodPressure.trim());
+    }
+    if (patient.hasHypertension !== undefined) {
+      formData.append('has_hypertension', String(patient.hasHypertension));
+    }
+    if (patient.priorEyeTreatment?.trim()) {
+      formData.append('prior_eye_treatment', patient.priorEyeTreatment.trim());
+    }
+    formData.append('eye_side', eyeSide);
 
     onAnalyze(formData);
   };
@@ -146,6 +177,11 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+              {patient.patientCode && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-teal-500/20 text-teal-300 border border-teal-500/40">
+                  {patient.patientCode}
+                </span>
+              )}
               <span className="font-bold text-sm text-white tracking-wide truncate">
                 {patient.name?.trim() || 'Patient Details Not Entered'}
               </span>
@@ -153,8 +189,13 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
                 {patient.age > 0 ? `${patient.age}y` : 'Age N/A'} • {patient.gender || 'Male'}
               </span>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40">
-                {patient.eyeSide === 'RIGHT' ? 'Right Eye' : 'Left Eye'}
+                {eyeSide === 'RIGHT' ? 'Right Eye (OD)' : 'Left Eye (OS)'}
               </span>
+              {patient.visitId && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/35">
+                  Visit #{patient.visitId}
+                </span>
+              )}
             </div>
 
             {/* History & Symptoms Tags */}
@@ -200,13 +241,40 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
                 {lang === 'hi' ? 'रेटिना फोटो अपलोड' : 'Upload Retinal Photo'}
               </h3>
               <p className="text-xs text-slate-400">
-                {lang === 'hi' ? 'फंडस कैमरा इमेज चुनें' : 'Scanning ' + (patient.eyeSide === 'RIGHT' ? 'Right Eye' : 'Left Eye')}
+                {lang === 'hi' ? 'फंडस कैमरा इमेज चुनें' : 'Scanning ' + (eyeSide === 'RIGHT' ? 'Right Eye (OD)' : 'Left Eye (OS)')}
               </p>
             </div>
           </div>
-          <span className="text-[11px] text-emerald-300 font-semibold bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/25">
-            Free Quality Check
-          </span>
+          <div className="flex items-center space-x-1.5 bg-slate-900/90 border border-white/10 rounded-xl p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setEyeSide('RIGHT');
+                onEyeSideChange?.('RIGHT');
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                eyeSide === 'RIGHT'
+                  ? 'bg-sky-500 text-slate-950 shadow-sm'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              OD (Right)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setEyeSide('LEFT');
+                onEyeSideChange?.('LEFT');
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                eyeSide === 'LEFT'
+                  ? 'bg-sky-500 text-slate-950 shadow-sm'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              OS (Left)
+            </button>
+          </div>
         </div>
 
         {/* Dropzone with Pulse Ring */}

@@ -16,12 +16,21 @@ import { uploadAndAnalyzeScreening, listScreenings, getScreeningDetail, getStore
 import { FileText, PlusCircle, AlertTriangle, Eye, ShieldAlert, LogIn, Lock } from 'lucide-react';
 
 const initialPatientState: ActivePatientState = {
+  patientId: undefined,
+  patientCode: undefined,
+  visitId: undefined,
   name: '',
   age: 0,
   gender: 'Male',
   eyeSide: 'RIGHT',
   phone: '',
   email: '',
+  addressOrVillage: '',
+  diabetesYears: null,
+  bloodSugar: '',
+  bloodPressure: '',
+  hasHypertension: false,
+  priorEyeTreatment: '',
   historyItems: [],
   historyNote: '',
   symptomsItems: [],
@@ -329,6 +338,12 @@ export default function App() {
       } else {
         setActiveScreening(result);
         setIqaRejection(null);
+        setActivePatient((prev) => ({
+          ...prev,
+          patientId: typeof result.patient?.id === 'number' ? result.patient.id : prev.patientId,
+          patientCode: result.patient?.patient_code || prev.patientCode,
+          visitId: result.visit_id ?? prev.visitId,
+        }));
       }
 
       if (activeTab === 'intake') {
@@ -563,6 +578,27 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => {
+                        const nextEye: 'RIGHT' | 'LEFT' =
+                          (activeScreening?.eye_side || activePatient.eyeSide) === 'RIGHT' ? 'LEFT' : 'RIGHT';
+                        setActivePatient((prev) => ({
+                          ...prev,
+                          patientId:
+                            typeof activeScreening?.patient?.id === 'number'
+                              ? activeScreening.patient.id
+                              : prev.patientId,
+                          patientCode: activeScreening?.patient?.patient_code || prev.patientCode,
+                          visitId: activeScreening?.visit_id ?? prev.visitId,
+                          eyeSide: nextEye,
+                        }));
+                        setShowStudioUploader(true);
+                      }}
+                      className="px-3.5 py-1.5 rounded-xl bg-teal-500/15 hover:bg-teal-500/25 border border-teal-400/40 text-xs font-bold text-teal-300 transition"
+                    >
+                      Scan {(activeScreening?.eye_side || activePatient.eyeSide) === 'RIGHT' ? 'Left Eye (OS)' : 'Right Eye (OD)'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setShowStudioUploader((v) => !v)}
                       className="px-3.5 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/40 text-xs font-bold text-sky-300 transition"
                     >
@@ -579,6 +615,7 @@ export default function App() {
                       onAnalyze={handleAnalyze}
                       isLoading={isLoading}
                       onEditPatient={() => setActiveTab('intake')}
+                      onEyeSideChange={(side) => setActivePatient((prev) => ({ ...prev, eyeSide: side }))}
                     />
                   </div>
                 )}
@@ -631,6 +668,7 @@ export default function App() {
                     onAnalyze={handleAnalyze}
                     isLoading={isLoading}
                     onEditPatient={() => setActiveTab('intake')}
+                    onEyeSideChange={(side) => setActivePatient((prev) => ({ ...prev, eyeSide: side }))}
                   />
                 </div>
 

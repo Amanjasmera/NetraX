@@ -1,12 +1,38 @@
 from pathlib import Path
 import torch
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
-from sqlalchemy import text
+from sqlalchemy import func, text
+from sqlalchemy.orm import Session
 from app.config import UPLOAD_DIR, MODEL_BACKBONE, MODEL_WEIGHTS_PATH, DEVICE
-from app.database import engine
+from app.database import engine, get_db
+from app.models import Patient, Visit, RetinalScan
 
 router = APIRouter(tags=["System & Health"])
+
+
+@router.get("/health/db", summary="PostgreSQL Live Health & Patient Count Check")
+def database_health_check(db: Session = Depends(get_db)):
+    """Executes SELECT 1 on the active SQL database and returns live connection status and patient count."""
+    try:
+        select_val = db.execute(text("SELECT 1")).scalar()
+        total_patients = db.query(func.count(Patient.id)).scalar() or 0
+        total_visits = db.query(func.count(Visit.id)).scalar() or 0
+        total_scans = db.query(func.count(RetinalScan.id)).scalar() or 0
+        return {
+            "status": "ok",
+            "connected": True,
+            "database": engine.dialect.name,
+            "select_1": select_val,
+            "total_patients": int(total_patients),
+            "total_visits": int(total_visits),
+            "total_scans": int(total_scans),
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database health check failed: {exc}",
+        )
 
 @router.get("/health")
 def health_check():

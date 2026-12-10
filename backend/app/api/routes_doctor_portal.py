@@ -16,12 +16,13 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_, and_, not_, desc, case, cast, func, String as SqlString
 
 from app.database import get_db
-from app.models import Screening, Patient, DoctorReview, User, ClinicDevice
+from app.models import Screening, Patient, Visit, RetinalScan, DoctorReview, User, ClinicDevice
 from app.core.auth import require_doctor, get_optional_current_user
 from app.schemas import (
     DoctorStatsResponse,
     DoctorQueueItem,
     DoctorQueuePatient,
+    DoctorQueueScanItem,
     DoctorReviewActionPayload,
     ClinicDeviceCreate,
     ClinicDeviceResponse
@@ -30,6 +31,31 @@ from app.services.screening_service import ScreeningService
 
 router = APIRouter(prefix="/doctor", tags=["Doctor Portal"])
 service = ScreeningService()
+
+
+def _normalize_file_url(path_str: Optional[str]) -> Optional[str]:
+    if not path_str:
+        return None
+    from pathlib import Path
+    return f"/api/v1/files/{Path(path_str).name}"
+
+
+def _derive_priority_level(screening: Screening, visit: Optional[Visit], scan: Optional[RetinalScan]) -> str:
+    if visit and visit.priority_level:
+        return visit.priority_level
+    grade_val = (
+        scan.ai_icdr_grade
+        if scan is not None
+        else (screening.icdr_grade if screening.icdr_grade is not None else (screening.predicted_grade or 0))
+    )
+    uncertain = bool(scan.is_uncertain) if scan is not None else bool(screening.requires_manual_doctor_review)
+    if grade_val >= 3:
+        return "high"
+    if uncertain:
+        return "uncertain"
+    if grade_val == 2:
+        return "moderate"
+    return "normal"
 
 
 def _completed_screening_expr():
@@ -93,7 +119,12 @@ def get_doctor_review_queue(
     Uses the exact same mutually exclusive status predicates as /stats.
     """
     completed_expr = _completed_screening_expr()
-    query = db.query(Screening).join(Patient, Screening.patient_id == Patient.id, isouter=True)
+    query = (
+        db.query(Screening)
+        .join(Patient, Screening.patient_id == Patient.id, isouter=True)
+        .outerjoin(Visit, Screening.visit_id == Visit.id)
+        .outerjoin(RetinalScan, Screening.retinal_scan_id == RetinalScan.id)
+    )
 
     if status_filter:
         normalized_status = status_filter.upper()
@@ -116,16 +147,36 @@ def get_doctor_review_queue(
         search_term = f"%{search}%"
         query = query.filter(
             or_(
-                Patient.name.ilike(search_term),
                 Patient.full_name.ilike(search_term),
+                Patient.patient_code.ilike(search_term),
+                Patient.phone.ilike(search_term),
+                Patient.address_or_village.ilike(search_term),
                 Screening.patient_phone.ilike(search_term),
                 Screening.patient_email.ilike(search_term),
                 Screening.record_id.ilike(search_term)
             )
         )
 
-    # Sort: pending cases first, then higher ICDR severity, then newest first
+    # Sort strictly by priority_level (high=1 & uncertain=2 first, then moderate=3, normal=4),
+    # then pending cases first, higher ICDR severity, and newest first
+    effective_priority_expr = func.coalesce(
+        Visit.priority_level,
+        case(
+            (func.coalesce(Screening.icdr_grade, Screening.predicted_grade, 0) >= 3, "high"),
+            (Screening.requires_manual_doctor_review == True, "uncertain"),
+            (func.coalesce(Screening.icdr_grade, Screening.predicted_grade, 0) == 2, "moderate"),
+            else_="normal",
+        ),
+    )
+    priority_rank_expr = case(
+        (effective_priority_expr == "high", 1),
+        (effective_priority_expr == "uncertain", 2),
+        (effective_priority_expr == "moderate", 3),
+        else_=4,
+    )
+
     screenings = query.order_by(
+        priority_rank_expr.asc(),
         desc(case((not_(completed_expr), 1), else_=0)),
         desc(func.coalesce(Screening.icdr_grade, Screening.predicted_grade, 0)),
         desc(Screening.created_at)
@@ -134,29 +185,30 @@ def get_doctor_review_queue(
     items = []
     for s in screenings:
         p = s.patient
+        visit = s.visit
+        scan = s.retinal_scan
         doctor = s.doctor_review
         rec_id = s.record_id or str(s.id)
-        pat_name = (p.name or p.full_name) if p else "Unnamed Patient"
+        pat_name = p.full_name if p else "Unnamed Patient"
 
         grade_val = s.icdr_grade if s.icdr_grade is not None else (s.predicted_grade if s.predicted_grade is not None else 0)
         stage_str = s.stage_label or s.grade_name or "No DR"
         conf_val = s.model_confidence if s.model_confidence is not None else (s.confidence or 0.0)
 
-        raw_url = s.raw_image_url
-        if not raw_url and s.raw_image_path:
-            from pathlib import Path
-            raw_url = f"/api/v1/files/{Path(s.raw_image_path).name}"
-
-        heatmap_url = s.heatmap_image_url
+        raw_url = s.raw_image_url or _normalize_file_url(s.raw_image_path)
+        heatmap_url = s.heatmap_image_url or (_normalize_file_url(scan.gradcam_image_path) if scan else None)
 
         doc_name = None
         if s.reviewed_by_doctor:
             doc_name = s.reviewed_by_doctor.full_name or s.reviewed_by_doctor.username
+        elif scan and scan.doctor:
+            doc_name = scan.doctor.full_name or scan.doctor.username
         elif doctor:
             doc_name = doctor.doctor_name
 
         is_row_completed = (
-            (s.approval_status or "") == "CLINICIAN_SIGNED_OFF"
+            (visit is not None and visit.status == "verified" and scan is not None and scan.verified_at is not None)
+            or (s.approval_status or "") == "CLINICIAN_SIGNED_OFF"
             or (s.status or "") == "Doctor Verified"
             or (
                 (s.review_status or "") in ("REVIEWED", "URGENT_FOLLOWUP")
@@ -169,23 +221,61 @@ def get_doctor_review_queue(
             else ("REVIEWED" if is_row_completed else "PENDING_REVIEW")
         )
 
+        sibling_scans: List[DoctorQueueScanItem] = []
+        if visit and visit.retinal_scans:
+            for sc in sorted(visit.retinal_scans, key=lambda x: (0 if x.eye_side == "OD" else 1, x.id)):
+                sibling_scans.append(DoctorQueueScanItem(
+                    scan_id=sc.id,
+                    visit_id=sc.visit_id,
+                    eye_side=sc.eye_side,
+                    original_image_url=_normalize_file_url(sc.original_image_path),
+                    gradcam_image_url=_normalize_file_url(sc.gradcam_image_path),
+                    image_quality_ok=bool(sc.image_quality_ok),
+                    ai_icdr_grade=sc.ai_icdr_grade,
+                    uncertainty_score=sc.uncertainty_score,
+                    is_uncertain=bool(sc.is_uncertain),
+                    doctor_id=sc.doctor_id,
+                    doctor_override_grade=sc.doctor_override_grade,
+                    doctor_notes=sc.doctor_notes,
+                    recommended_action=sc.recommended_action,
+                    verified_at=sc.verified_at.isoformat() if sc.verified_at else None,
+                    screening_record_id=sc.screening.record_id if sc.screening else None,
+                ))
+
+        priority_val = _derive_priority_level(s, visit, scan)
+
         items.append(DoctorQueueItem(
             id=rec_id,
             record_id=rec_id,
+            visit_id=visit.id if visit else s.visit_id,
+            scan_id=scan.id if scan else s.retinal_scan_id,
+            priority_level=priority_val,
+            visit_status=visit.status if visit else ("verified" if is_row_completed else "pending_review"),
+            next_followup_date=visit.next_followup_date.isoformat() if visit and visit.next_followup_date else None,
+            recommended_action=scan.recommended_action if scan else (doctor.referral_recommendation if doctor else None),
+            is_uncertain=bool(scan.is_uncertain) if scan else bool(s.requires_manual_doctor_review),
             patient=DoctorQueuePatient(
                 id=p.id if p else None,
+                patient_code=p.patient_code if p else None,
                 name=pat_name,
                 age=p.age if p else None,
                 gender=p.gender if p else None,
-                phone=s.patient_phone,
+                phone=s.patient_phone or (p.phone if p else None),
                 email=s.patient_email,
+                address_or_village=p.address_or_village if p else None,
+                diabetes_years=p.diabetes_years if p else None,
+                blood_sugar=p.blood_sugar if p else None,
+                blood_pressure=p.blood_pressure if p else None,
+                has_hypertension=bool(p.has_hypertension) if p else False,
+                eye_symptoms=p.eye_symptoms if p else None,
+                prior_eye_treatment=p.prior_eye_treatment if p else None,
                 diabetes_history=(p.diabetes_history if p and p.diabetes_history else "Not specified"),
-                symptoms=p.symptoms if p else None
+                symptoms=(p.eye_symptoms if p else None)
             ),
             patient_name=pat_name,
             age=p.age if p else None,
             gender=p.gender if p else None,
-            eye_side=s.eye_side or "Right Eye (OD)",
+            eye_side=s.eye_side or ("Right Eye (OD)" if (scan and scan.eye_side == "OD") else "Left Eye (OS)"),
             icdr_grade=grade_val,
             stage_label=stage_str,
             model_confidence=conf_val,
@@ -198,15 +288,16 @@ def get_doctor_review_queue(
             heatmap_image_url=heatmap_url,
             review_requested=bool(s.review_requested),
             review_status=effective_review_status,
-            doctor_suggestion=s.doctor_suggestion or (doctor.clinical_notes if doctor else None),
+            doctor_suggestion=(scan.doctor_notes if scan and scan.doctor_notes else None) or s.doctor_suggestion or (doctor.clinical_notes if doctor else None),
             doctor_contact_info=s.doctor_contact_info,
-            reviewed_at=s.reviewed_at.isoformat() if s.reviewed_at else (doctor.reviewed_at.isoformat() if doctor and doctor.reviewed_at else None),
+            reviewed_at=(scan.verified_at.isoformat() if scan and scan.verified_at else None) or (s.reviewed_at.isoformat() if s.reviewed_at else (doctor.reviewed_at.isoformat() if doctor and doctor.reviewed_at else None)),
             reviewed_by_doctor_name=doc_name,
-            doctor_final_grade=s.doctor_final_grade if s.doctor_final_grade is not None else (doctor.confirmed_grade if doctor else None),
+            doctor_final_grade=(scan.doctor_override_grade if scan and scan.doctor_override_grade is not None else None) if (scan and scan.doctor_override_grade is not None) else (s.doctor_final_grade if s.doctor_final_grade is not None else (doctor.confirmed_grade if doctor else None)),
             ai_overridden=bool(s.ai_overridden) if s.ai_overridden is not None else (doctor.was_overridden if doctor else False),
             created_at=s.created_at.isoformat() if s.created_at else None,
             referral_urgency=s.referral_urgency or "ROUTINE",
-            status=s.status or "ANALYZED"
+            status=s.status or "ANALYZED",
+            visit_scans=sibling_scans,
         ))
 
     return items
@@ -287,6 +378,21 @@ def submit_doctor_portal_review(
         review.was_overridden = screening.ai_overridden
         review.clinical_notes = payload.doctor_suggestion
         review.reviewed_at = now_utc
+
+    # Sync normalized RetinalScan & Visit if linked
+    if screening.retinal_scan_id:
+        scan_row = db.query(RetinalScan).filter(RetinalScan.id == screening.retinal_scan_id).first()
+        if scan_row:
+            scan_row.doctor_id = current_user.id
+            scan_row.doctor_override_grade = effective_grade
+            scan_row.doctor_notes = payload.doctor_suggestion
+            scan_row.recommended_action = review.referral_recommendation
+            scan_row.verified_at = now_utc
+
+    if screening.visit_id:
+        visit_row = db.query(Visit).filter(Visit.id == screening.visit_id).first()
+        if visit_row:
+            visit_row.status = "pending_review" if payload.review_status == "PENDING_REVIEW" else "verified"
 
     db.commit()
     db.refresh(screening)
@@ -410,7 +516,7 @@ def capture_device_screening(
             )
         target_doctor_id = device.doctor_id
     elif current_user:
-        if current_user.role.lower() != "doctor":
+        if (current_user.role or "").lower() not in {"doctor", "clinician", "admin"}:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Doctor Portal access restricted to certified doctors."

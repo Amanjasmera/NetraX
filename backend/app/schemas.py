@@ -79,17 +79,49 @@ class DoctorStatsResponse(BaseModel):
 
 class DoctorQueuePatient(BaseModel):
     id: Optional[int] = None
+    patient_code: Optional[str] = None
     name: str
     age: Optional[int] = None
     gender: Optional[str] = None
     phone: Optional[str] = None
     email: Optional[str] = None
+    address_or_village: Optional[str] = None
+    diabetes_years: Optional[float] = None
+    blood_sugar: Optional[str] = None
+    blood_pressure: Optional[str] = None
+    has_hypertension: Optional[bool] = False
+    eye_symptoms: Optional[str] = None
+    prior_eye_treatment: Optional[str] = None
     diabetes_history: Optional[str] = None
     symptoms: Optional[str] = None
+
+class DoctorQueueScanItem(BaseModel):
+    scan_id: int
+    visit_id: int
+    eye_side: str
+    original_image_url: Optional[str] = None
+    gradcam_image_url: Optional[str] = None
+    image_quality_ok: bool = True
+    ai_icdr_grade: int = 0
+    uncertainty_score: float = 0.0
+    is_uncertain: bool = False
+    doctor_id: Optional[int] = None
+    doctor_override_grade: Optional[int] = None
+    doctor_notes: Optional[str] = None
+    recommended_action: Optional[str] = None
+    verified_at: Optional[str] = None
+    screening_record_id: Optional[str] = None
 
 class DoctorQueueItem(BaseModel):
     id: str
     record_id: str
+    visit_id: Optional[int] = None
+    scan_id: Optional[int] = None
+    priority_level: Optional[str] = "normal"
+    visit_status: Optional[str] = "pending_review"
+    next_followup_date: Optional[str] = None
+    recommended_action: Optional[str] = None
+    is_uncertain: bool = False
     patient: DoctorQueuePatient
     patient_name: str
     age: Optional[int] = None
@@ -116,6 +148,7 @@ class DoctorQueueItem(BaseModel):
     created_at: Optional[str] = None
     referral_urgency: Optional[str] = "ROUTINE"
     status: Optional[str] = "ANALYZED"
+    visit_scans: List[DoctorQueueScanItem] = []
 
 class ScreeningResponse(ScreeningBase):
     id: int

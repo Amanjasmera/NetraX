@@ -4,10 +4,22 @@ export type ReferralUrgency = 'ROUTINE' | 'NON_URGENT' | 'URGENT' | 'CRITICAL' |
 
 export interface Patient {
   id: string | number;
+  patient_code?: string;
   full_name: string;
   age: number;
   gender: string;
+  phone?: string;
+  email?: string | null;
+  address_or_village?: string;
+  diabetes_years?: number | null;
+  blood_sugar?: string | null;
+  blood_pressure?: string | null;
+  has_hypertension?: boolean;
+  eye_symptoms?: string | null;
+  prior_eye_treatment?: string | null;
   diabetes_history: string;
+  visit_count?: number;
+  latest_visit_date?: string | null;
   created_at?: string;
   symptoms?: string;
 }
@@ -67,6 +79,14 @@ export interface DoctorReview {
 
 export interface ScreeningDetail {
   id: string;
+  record_id?: string;
+  visit_id?: number | null;
+  scan_id?: number | null;
+  priority_level?: string | null;
+  next_followup_date?: string | null;
+  recommended_action?: string | null;
+  doctor_override_grade?: number | null;
+  is_uncertain?: boolean;
   patient: Patient;
   eye_side: EyeSide;
   raw_image_url: string;
@@ -201,6 +221,15 @@ export interface DoctorReviewActionPayload {
   doctor_final_grade?: number;
 }
 
+export interface ScanVerifyPayload {
+  doctor_override_grade?: number;
+  doctor_notes: string;
+  recommended_action?: string;
+  next_followup_date?: string;
+  review_status?: string;
+  doctor_contact_info?: string;
+}
+
 export interface DoctorStats {
   pending_reviews: number;
   high_risk_cases: number;
@@ -210,18 +239,51 @@ export interface DoctorStats {
 
 export interface DoctorQueuePatient {
   id?: number | null;
+  patient_code?: string | null;
   name: string;
   age?: number | null;
   gender?: string | null;
   phone?: string | null;
   email?: string | null;
+  address_or_village?: string | null;
+  diabetes_years?: number | null;
+  blood_sugar?: string | null;
+  blood_pressure?: string | null;
+  has_hypertension?: boolean;
+  eye_symptoms?: string | null;
+  prior_eye_treatment?: string | null;
   diabetes_history?: string | null;
   symptoms?: string | null;
+}
+
+export interface DoctorQueueScanItem {
+  scan_id: number;
+  visit_id: number;
+  eye_side: 'OD' | 'OS' | string;
+  original_image_url?: string | null;
+  gradcam_image_url?: string | null;
+  image_quality_ok: boolean;
+  ai_icdr_grade: number;
+  uncertainty_score: number;
+  is_uncertain: boolean;
+  doctor_id?: number | null;
+  doctor_override_grade?: number | null;
+  doctor_notes?: string | null;
+  recommended_action?: string | null;
+  verified_at?: string | null;
+  screening_record_id?: string | null;
 }
 
 export interface DoctorQueueItem {
   id: string;
   record_id: string;
+  visit_id?: number | null;
+  scan_id?: number | null;
+  priority_level?: 'high' | 'uncertain' | 'moderate' | 'normal' | string;
+  visit_status?: 'pending_review' | 'verified' | string;
+  next_followup_date?: string | null;
+  recommended_action?: string | null;
+  is_uncertain?: boolean;
   patient: DoctorQueuePatient;
   patient_name: string;
   age?: number | null;
@@ -248,6 +310,7 @@ export interface DoctorQueueItem {
   created_at?: string | null;
   referral_urgency?: string;
   status?: string;
+  visit_scans?: DoctorQueueScanItem[];
 }
 
 export interface ClinicDevice {

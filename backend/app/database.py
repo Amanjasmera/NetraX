@@ -9,6 +9,12 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 logger = logging.getLogger("netrax.database")
 
 
+def _running_in_docker() -> bool:
+    """Detects Docker container execution via /.dockerenv or REQUIRE_POSTGRES env flag."""
+    require_pg = os.environ.get("REQUIRE_POSTGRES", "").strip().lower() in ("1", "true", "yes")
+    return require_pg or Path("/.dockerenv").exists()
+
+
 def _load_environment() -> None:
     """Load environment variables from .env files without overriding explicit env vars."""
     backend_dir = Path(__file__).resolve().parent.parent
@@ -37,17 +43,27 @@ def _normalize_postgres_driver(database_url: str) -> str:
 
 def resolve_database_url() -> str:
     """
-    Resolve DATABASE_URL from environment/.env with a safe local SQLite fallback
-    only when DATABASE_URL is unset/empty. Normalizes legacy 'postgres://' scheme
-    to 'postgresql://' for SQLAlchemy 2.0+.
+    Resolve DATABASE_URL from environment/.env.
+    Strictly enforces PostgreSQL when running in Docker (no SQLite fallback).
+    Allows SQLite fallback only for non-Docker local dev/unit test runs when DATABASE_URL is unset.
     """
-    _load_environment()
+    if not _running_in_docker():
+        _load_environment()
     raw_db_url = (os.environ.get("DATABASE_URL") or "").strip().strip("'\"")
 
     if raw_db_url:
         if raw_db_url.startswith("postgres://"):
-            return raw_db_url.replace("postgres://", "postgresql://", 1)
+            raw_db_url = raw_db_url.replace("postgres://", "postgresql://", 1)
+        if _running_in_docker() and raw_db_url.startswith("sqlite"):
+            raise RuntimeError(
+                "SQLite fallback is disabled inside Docker. Configure a valid PostgreSQL DATABASE_URL."
+            )
         return raw_db_url
+
+    if _running_in_docker():
+        raise RuntimeError(
+            "DATABASE_URL is not set. PostgreSQL is required when running NETRA X in Docker."
+        )
 
     data_dir = Path(__file__).resolve().parent.parent / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -81,10 +97,10 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
-def verify_db_connection(retries: int = 5, delay_seconds: float = 1.5) -> bool:
+def verify_db_connection(retries: int = 10, delay_seconds: float = 1.5) -> bool:
     """
-    Verifies database connectivity on startup with brief retries so services
-    starting alongside PostgreSQL on boot connect cleanly without manual intervention.
+    Verifies database connectivity on startup with retries so backend services
+    starting alongside PostgreSQL connect cleanly.
     """
     last_error = None
     attempts = 1 if IS_SQLITE else max(1, retries)
@@ -108,28 +124,46 @@ def verify_db_connection(retries: int = 5, delay_seconds: float = 1.5) -> bool:
     raise last_error
 
 
-def get_db():
-    """
-    FastAPI dependency that yields a SQLAlchemy database session per request
-    and ensures it is cleanly closed after request completion.
-    """
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
 def _ensure_postgres_columns_and_views() -> None:
-    """Idempotently ensures backward-compatible columns and views on PostgreSQL."""
+    """Idempotently ensures upgraded relational columns and views on PostgreSQL."""
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())
 
     with engine.begin() as conn:
+        if "users" in tables:
+            user_cols = {col["name"] for col in inspector.get_columns("users")}
+            if "password_hash" not in user_cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)"))
+                if "hashed_password" in user_cols:
+                    conn.execute(text("UPDATE users SET password_hash = hashed_password WHERE password_hash IS NULL"))
+            if "license_id" not in user_cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS license_id VARCHAR(60)"))
+
+        if "patients" in tables:
+            patient_cols = {col["name"] for col in inspector.get_columns("patients")}
+            pg_patient_additions = {
+                "patient_code": "VARCHAR(32)",
+                "full_name": "VARCHAR(120)",
+                "phone": "VARCHAR(30)",
+                "address_or_village": "VARCHAR(255)",
+                "diabetes_years": "DOUBLE PRECISION",
+                "blood_sugar": "VARCHAR(50)",
+                "blood_pressure": "VARCHAR(50)",
+                "has_hypertension": "BOOLEAN DEFAULT FALSE",
+                "eye_symptoms": "TEXT",
+                "prior_eye_treatment": "TEXT",
+                "diabetes_history": "VARCHAR(255) DEFAULT 'Type 2 Diabetes'",
+            }
+            for col_name, col_type in pg_patient_additions.items():
+                if col_name not in patient_cols:
+                    conn.execute(text(f"ALTER TABLE patients ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+
         if "screenings" in tables:
             screenings_cols = {col["name"] for col in inspector.get_columns("screenings")}
             pg_screenings_additions = {
                 "record_id": "VARCHAR(64)",
+                "visit_id": "INTEGER",
+                "retinal_scan_id": "INTEGER",
                 "approval_status": "VARCHAR(50) DEFAULT 'AUTO_APPROVED'",
                 "clinician_notes": "TEXT",
                 "raw_image_url": "VARCHAR(500)",
@@ -151,23 +185,11 @@ def _ensure_postgres_columns_and_views() -> None:
                 if col_name not in screenings_cols:
                     conn.execute(text(f"ALTER TABLE screenings ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
 
-        if "patients" in tables:
-            patient_cols = {col["name"] for col in inspector.get_columns("patients")}
-            if "symptoms" not in patient_cols:
-                conn.execute(text("ALTER TABLE patients ADD COLUMN IF NOT EXISTS symptoms TEXT"))
-            if "name" not in patient_cols and "full_name" in patient_cols:
-                conn.execute(text("ALTER TABLE patients ADD COLUMN IF NOT EXISTS name VARCHAR(120)"))
-
-        if "users" in tables:
-            user_cols = {col["name"] for col in inspector.get_columns("users")}
-            if "license_id" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS license_id VARCHAR(60)"))
-
         conn.execute(text("""
             CREATE OR REPLACE VIEW screening_records AS
             SELECT
                 s.record_id AS id,
-                COALESCE(p.name, p.full_name) AS patient_name,
+                p.full_name AS patient_name,
                 p.age,
                 p.gender,
                 COALESCE(s.icdr_grade, s.predicted_grade) AS dr_grade,
@@ -184,25 +206,121 @@ def _ensure_postgres_columns_and_views() -> None:
                 id,
                 full_name AS name,
                 email,
-                hashed_password AS password_hash,
+                password_hash,
                 role,
                 is_verified
             FROM users;
         """))
 
 
+def _ensure_sqlite_columns_and_views() -> None:
+    """Applies additive column & view checks when running local SQLite unit tests."""
+    with engine.connect() as conn:
+        user_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()}
+        if "password_hash" not in user_cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN password_hash VARCHAR(255)"))
+            if "hashed_password" in user_cols:
+                conn.execute(text("UPDATE users SET password_hash = hashed_password WHERE password_hash IS NULL"))
+        if "license_id" not in user_cols and user_cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN license_id VARCHAR(60)"))
+
+        patient_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(patients)")).fetchall()}
+        sqlite_patient_additions = {
+            "patient_code": "VARCHAR(32)",
+            "full_name": "VARCHAR(120)",
+            "phone": "VARCHAR(30)",
+            "address_or_village": "VARCHAR(255)",
+            "diabetes_years": "FLOAT",
+            "blood_sugar": "VARCHAR(50)",
+            "blood_pressure": "VARCHAR(50)",
+            "has_hypertension": "BOOLEAN DEFAULT 0",
+            "eye_symptoms": "TEXT",
+            "prior_eye_treatment": "TEXT",
+            "diabetes_history": "VARCHAR(255) DEFAULT 'Type 2 Diabetes'",
+        }
+        for col_name, col_type in sqlite_patient_additions.items():
+            if col_name not in patient_cols:
+                conn.execute(text(f"ALTER TABLE patients ADD COLUMN {col_name} {col_type}"))
+
+        screenings_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(screenings)")).fetchall()}
+        sqlite_screening_additions = {
+            "record_id": "VARCHAR(64)",
+            "visit_id": "INTEGER",
+            "retinal_scan_id": "INTEGER",
+            "approval_status": "VARCHAR(50) DEFAULT 'AUTO_APPROVED'",
+            "clinician_notes": "TEXT",
+            "raw_image_url": "VARCHAR(500)",
+            "heatmap_image_url": "VARCHAR(500)",
+            "uploaded_by_id": "INTEGER",
+            "reviewed_by_doctor_id": "INTEGER",
+            "device_id": "INTEGER",
+            "patient_phone": "VARCHAR(30)",
+            "patient_email": "VARCHAR(120)",
+            "review_requested": "BOOLEAN DEFAULT 0",
+            "review_status": "VARCHAR(50) DEFAULT 'NOT_REQUESTED'",
+            "doctor_suggestion": "TEXT",
+            "doctor_contact_info": "VARCHAR(120)",
+            "reviewed_at": "TIMESTAMP",
+            "doctor_final_grade": "INTEGER",
+            "ai_overridden": "BOOLEAN DEFAULT 0",
+        }
+        for col_name, col_type in sqlite_screening_additions.items():
+            if col_name not in screenings_cols:
+                conn.execute(text(f"ALTER TABLE screenings ADD COLUMN {col_name} {col_type}"))
+
+        conn.execute(text("DROP VIEW IF EXISTS screening_records"))
+        conn.execute(text("""
+            CREATE VIEW screening_records AS
+            SELECT
+                s.record_id AS id,
+                p.full_name AS patient_name,
+                p.age,
+                p.gender,
+                COALESCE(s.icdr_grade, s.predicted_grade) AS dr_grade,
+                COALESCE(s.model_confidence, s.confidence) AS confidence,
+                s.status,
+                COALESCE(s.clinician_notes, s.doctor_notes) AS doctor_notes
+            FROM screenings s
+            LEFT JOIN patients p ON s.patient_id = p.id;
+        """))
+
+        conn.execute(text("DROP VIEW IF EXISTS users_view"))
+        conn.execute(text("""
+            CREATE VIEW users_view AS
+            SELECT
+                id,
+                full_name AS name,
+                email,
+                password_hash,
+                role,
+                is_verified
+            FROM users;
+        """))
+        conn.commit()
+
+
+def get_db():
+    """
+    FastAPI dependency that yields a SQLAlchemy database session per request
+    and ensures it is cleanly closed after request completion.
+    """
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
 def init_db():
     """
-    Verifies DB connectivity, auto-creates all database tables (users, patients,
-    screenings, lesions, doctor_reviews, active_learning_logs, predictions,
-    audit_logs, clinic_devices) on startup if missing, applies dialect-safe
-    compatibility checks, and seeds default user/doctor accounts.
+    Verifies DB connectivity, auto-creates all relational tables (`users`, `patients`,
+    `visits`, `retinal_scans`, plus clinical/audit tables) on startup, ensures schema
+    compatibility, and seeds default clinic accounts (`doctor`, `technician`, `admin`, `user`).
     """
     import app.models  # Ensures all ORM models are registered on Base.metadata
 
     verify_db_connection()
 
-    # On SQLite local development, ensure users.id is an INTEGER AUTOINCREMENT PK
     if engine.dialect.name == "sqlite":
         try:
             with engine.connect() as conn:
@@ -215,97 +333,18 @@ def init_db():
                         conn.execute(text("DROP TABLE IF EXISTS users"))
                         conn.commit()
         except Exception as e:
-            print(f"Notice on SQLite user table upgrade: {e}")
+            logger.warning("SQLite user table check notice: %s", e)
 
     Base.metadata.create_all(bind=engine)
 
-    # SQLite/PostgreSQL safe column checks and compatibility views
     try:
         if engine.dialect.name == "sqlite":
-            with engine.connect() as conn:
-                res = conn.execute(text("PRAGMA table_info(screenings)"))
-                screenings_cols = {row[1] for row in res.fetchall()}
-                if "record_id" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN record_id VARCHAR(64)"))
-                if "approval_status" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN approval_status VARCHAR(50) DEFAULT 'AUTO_APPROVED'"))
-                if "clinician_notes" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN clinician_notes TEXT"))
-                if "raw_image_url" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN raw_image_url VARCHAR(500)"))
-                if "heatmap_image_url" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN heatmap_image_url VARCHAR(500)"))
-                if "uploaded_by_id" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN uploaded_by_id INTEGER"))
-                if "reviewed_by_doctor_id" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN reviewed_by_doctor_id INTEGER"))
-                if "device_id" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN device_id INTEGER"))
-                if "patient_phone" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN patient_phone VARCHAR(30)"))
-                if "patient_email" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN patient_email VARCHAR(120)"))
-                if "review_requested" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN review_requested BOOLEAN DEFAULT 0"))
-                if "review_status" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN review_status VARCHAR(50) DEFAULT 'NOT_REQUESTED'"))
-                if "doctor_suggestion" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN doctor_suggestion TEXT"))
-                if "doctor_contact_info" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN doctor_contact_info VARCHAR(120)"))
-                if "reviewed_at" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN reviewed_at TIMESTAMP"))
-                if "doctor_final_grade" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN doctor_final_grade INTEGER"))
-                if "ai_overridden" not in screenings_cols:
-                    conn.execute(text("ALTER TABLE screenings ADD COLUMN ai_overridden BOOLEAN DEFAULT 0"))
-                
-                res_pat = conn.execute(text("PRAGMA table_info(patients)"))
-                patient_cols = {row[1] for row in res_pat.fetchall()}
-                if "symptoms" not in patient_cols:
-                    conn.execute(text("ALTER TABLE patients ADD COLUMN symptoms TEXT"))
-                if "name" not in patient_cols and "full_name" in patient_cols:
-                    conn.execute(text("ALTER TABLE patients ADD COLUMN name VARCHAR(120)"))
-
-                res_users = conn.execute(text("PRAGMA table_info(users)"))
-                user_cols = {row[1] for row in res_users.fetchall()}
-                if "license_id" not in user_cols and user_cols:
-                    conn.execute(text("ALTER TABLE users ADD COLUMN license_id VARCHAR(60)"))
-
-                # Create compatibility views for legacy test assertions
-                conn.execute(text("""
-                    CREATE VIEW IF NOT EXISTS screening_records AS
-                    SELECT 
-                        s.record_id AS id, 
-                        COALESCE(p.name, p.full_name) AS patient_name, 
-                        p.age, 
-                        p.gender, 
-                        COALESCE(s.icdr_grade, s.predicted_grade) AS dr_grade, 
-                        COALESCE(s.model_confidence, s.confidence) AS confidence, 
-                        s.status, 
-                        COALESCE(s.clinician_notes, s.doctor_notes) AS doctor_notes 
-                    FROM screenings s
-                    LEFT JOIN patients p ON s.patient_id = p.id;
-                """))
-
-                conn.execute(text("""
-                    CREATE VIEW IF NOT EXISTS users_view AS
-                    SELECT 
-                        id, 
-                        full_name AS name, 
-                        email, 
-                        hashed_password AS password_hash, 
-                        role, 
-                        is_verified 
-                    FROM users;
-                """))
-                conn.commit()
+            _ensure_sqlite_columns_and_views()
         elif engine.dialect.name == "postgresql":
             _ensure_postgres_columns_and_views()
     except Exception as e:
-        print(f"Notice: database initialization / view setup: {e}")
+        logger.warning("Database compatibility check notice: %s", e)
 
-    # Seed default user and doctor accounts automatically on fresh DB startup
     try:
         from app.core.auth import seed_default_users
         db = SessionLocal()
@@ -314,4 +353,4 @@ def init_db():
         finally:
             db.close()
     except Exception as e:
-        print(f"Notice: default user seeding skipped: {e}")
+        logger.warning("Default user seeding notice: %s", e)

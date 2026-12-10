@@ -7,14 +7,21 @@ import {
   Upload, Play, Square, Laptop, Key, Compass
 } from 'lucide-react';
 import { 
-  DoctorStats, DoctorQueueItem, DoctorReviewActionPayload, UserProfile,
+  DoctorStats, DoctorQueueItem, DoctorQueueScanItem, DoctorReviewActionPayload, UserProfile,
   ClinicDevice
 } from '../types';
 import { 
-  getDoctorStats, getDoctorQueue, submitDoctorPortalReview, getUserRole, getStoredUser,
-  getDoctorDevices, registerDoctorDevice, deleteDoctorDevice, captureDeviceEyeImage,
-  resolveAssetUrl
+  getDoctorStats, getDoctorQueue, submitDoctorPortalReview, verifyRetinalScan,
+  getUserRole, getStoredUser, getDoctorDevices, registerDoctorDevice,
+  deleteDoctorDevice, captureDeviceEyeImage, resolveAssetUrl
 } from '../services/api';
+
+const PRIORITY_BADGES: Record<string, { label: string; cls: string }> = {
+  high: { label: 'High Risk', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' },
+  uncertain: { label: 'Uncertain', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' },
+  moderate: { label: 'Moderate', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/35' },
+  normal: { label: 'Normal', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35' },
+};
 
 interface DoctorPortalProps {
   activeSection?: 'queue' | 'machine-capture';
@@ -78,21 +85,28 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const [dragStart, setDragStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
   // Doctor Review Form state & Clinical Decision Mode
+  const [activeScan, setActiveScan] = useState<DoctorQueueScanItem | null>(null);
   const [decisionMode, setDecisionMode] = useState<'agree' | 'override'>('agree');
   const [confirmedGrade, setConfirmedGrade] = useState<number>(0);
   const [actionStatus, setActionStatus] = useState<string>('REVIEWED');
   const [doctorSuggestion, setDoctorSuggestion] = useState<string>('');
+  const [recommendedAction, setRecommendedAction] = useState<string>('');
+  const [nextFollowupDate, setNextFollowupDate] = useState<string>('');
   const [clinicContact, setClinicContact] = useState<string>('');
   const [submittingReview, setSubmittingReview] = useState<boolean>(false);
   const [submitSuccess, setSubmitSuccess] = useState<boolean>(false);
   const [reviewFormError, setReviewFormError] = useState<string | null>(null);
   const [isEditingReview, setIsEditingReview] = useState<boolean>(false);
 
-  const isCaseSignedOff = (item: DoctorQueueItem | null): boolean =>
-    Boolean(
+  const isCaseSignedOff = (item: DoctorQueueItem | null, scan: DoctorQueueScanItem | null = activeScan): boolean => {
+    if (scan) {
+      return Boolean(scan.verified_at);
+    }
+    return Boolean(
       item &&
-        (item.review_status === 'REVIEWED' || item.review_status === 'URGENT_FOLLOWUP')
+        (item.review_status === 'REVIEWED' || item.review_status === 'URGENT_FOLLOWUP' || item.visit_status === 'verified')
     );
+  };
 
   // Sync section tab with dedicated top Doctor navbar
   const [internalPortalTab, setInternalPortalTab] = useState<'queue' | 'machine-capture'>(activeSection || 'queue');
@@ -204,24 +218,38 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
     }
   }, [isDoctor, portalTab]);
 
-  // Synchronize form when selected case changes
+  // Synchronize active scan & form when selected case changes
   useEffect(() => {
     if (selectedCase) {
+      const visitScans = selectedCase.visit_scans || [];
+      const initialScan =
+        visitScans.find((s) => s.scan_id === selectedCase.scan_id) ||
+        visitScans[0] ||
+        null;
+      setActiveScan(initialScan);
+
+      const baseGrade = initialScan?.ai_icdr_grade ?? selectedCase.icdr_grade;
+      const overrideGrade = initialScan?.doctor_override_grade ?? selectedCase.doctor_final_grade;
       const isOverridden = Boolean(
-        selectedCase.ai_overridden || 
-        (selectedCase.doctor_final_grade != null && selectedCase.doctor_final_grade !== selectedCase.icdr_grade)
+        (overrideGrade != null && overrideGrade !== baseGrade) || selectedCase.ai_overridden
       );
       setDecisionMode(isOverridden ? 'override' : 'agree');
-      setConfirmedGrade(selectedCase.doctor_final_grade ?? selectedCase.icdr_grade);
+      setConfirmedGrade(overrideGrade ?? baseGrade);
       const existingReviewStatus =
         selectedCase.review_status === 'URGENT_FOLLOWUP' || selectedCase.review_status === 'REVIEWED'
           ? selectedCase.review_status
-          : selectedCase.icdr_grade >= 3
+          : baseGrade >= 3
           ? 'URGENT_FOLLOWUP'
           : 'REVIEWED';
       setActionStatus(existingReviewStatus);
-      const signed = isCaseSignedOff(selectedCase);
-      setDoctorSuggestion(signed ? (selectedCase.doctor_suggestion || '') : '');
+      const signed = isCaseSignedOff(selectedCase, initialScan);
+      setDoctorSuggestion(
+        signed ? (initialScan?.doctor_notes || selectedCase.doctor_suggestion || '') : ''
+      );
+      setRecommendedAction(
+        signed ? (initialScan?.recommended_action || selectedCase.recommended_action || '') : ''
+      );
+      setNextFollowupDate(selectedCase.next_followup_date || '');
       setClinicContact(signed ? (selectedCase.doctor_contact_info || '') : '');
       setIsEditingReview(false);
       setReviewFormError(null);
@@ -230,8 +258,29 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       setZoom(1);
       setPan({ x: 0, y: 0 });
       setIsDragging(false);
+    } else {
+      setActiveScan(null);
     }
   }, [selectedCase?.record_id]);
+
+  // Synchronize inspection form when toggling OD/OS scan within a visit
+  const handleSelectVisitScan = (scan: DoctorQueueScanItem) => {
+    if (!selectedCase) return;
+    setActiveScan(scan);
+    const isOverridden =
+      scan.doctor_override_grade != null && scan.doctor_override_grade !== scan.ai_icdr_grade;
+    setDecisionMode(isOverridden ? 'override' : 'agree');
+    setConfirmedGrade(scan.doctor_override_grade ?? scan.ai_icdr_grade);
+    const signed = Boolean(scan.verified_at);
+    setDoctorSuggestion(signed ? (scan.doctor_notes || '') : '');
+    setRecommendedAction(signed ? (scan.recommended_action || '') : '');
+    setNextFollowupDate(selectedCase.next_followup_date || '');
+    setIsEditingReview(false);
+    setReviewFormError(null);
+    setSubmitSuccess(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
 
   // Zoom & Pan inspection handlers
   const handleZoomIn = () => setZoom((prev) => Math.min(prev + 0.5, 3));
@@ -260,7 +309,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const handleMouseUp = () => setIsDragging(false);
   const handleMouseLeave = () => setIsDragging(false);
 
-  // Submit doctor review
+  // Submit doctor review (prefers PATCH /api/scans/{scan_id}/verify)
   const handleReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCase) return;
@@ -272,29 +321,68 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
     try {
       setSubmittingReview(true);
       setReviewFormError(null);
-      const finalGrade = decisionMode === 'override' ? confirmedGrade : selectedCase.icdr_grade;
-      const payload: DoctorReviewActionPayload = {
-        doctor_suggestion: doctorSuggestion.trim(),
-        review_status: actionStatus,
-        doctor_contact_info: clinicContact.trim() || undefined,
-        confirmed_grade: finalGrade,
-        doctor_final_grade: finalGrade,
-      };
+      const baseGrade = activeScan?.ai_icdr_grade ?? selectedCase.icdr_grade;
+      const finalGrade = decisionMode === 'override' ? confirmedGrade : baseGrade;
+      const targetScanId = activeScan?.scan_id ?? selectedCase.scan_id;
 
-      const res = await submitDoctorPortalReview(selectedCase.record_id, payload);
+      let updatedReviewStatus = actionStatus;
+      let updatedReviewedAt = new Date().toISOString();
+
+      if (targetScanId) {
+        const scanRes = await verifyRetinalScan(targetScanId, {
+          doctor_override_grade: finalGrade,
+          doctor_notes: doctorSuggestion.trim(),
+          recommended_action: recommendedAction.trim() || undefined,
+          next_followup_date: nextFollowupDate || null,
+          review_status: actionStatus,
+          doctor_contact_info: clinicContact.trim() || undefined,
+        });
+        updatedReviewStatus =
+          actionStatus === 'URGENT_FOLLOWUP' ? 'URGENT_FOLLOWUP' : scanRes.visit_status === 'verified' ? 'REVIEWED' : actionStatus;
+        updatedReviewedAt = scanRes.verified_at || updatedReviewedAt;
+
+        if (activeScan) {
+          setActiveScan((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  doctor_override_grade: scanRes.doctor_override_grade ?? finalGrade,
+                  doctor_notes: scanRes.doctor_notes ?? doctorSuggestion.trim(),
+                  recommended_action: scanRes.recommended_action ?? recommendedAction.trim(),
+                  verified_at: updatedReviewedAt,
+                }
+              : prev
+          );
+        }
+      } else {
+        const payload: DoctorReviewActionPayload = {
+          doctor_suggestion: doctorSuggestion.trim(),
+          review_status: actionStatus,
+          doctor_contact_info: clinicContact.trim() || undefined,
+          confirmed_grade: finalGrade,
+          doctor_final_grade: finalGrade,
+        };
+        const res = await submitDoctorPortalReview(selectedCase.record_id, payload);
+        updatedReviewStatus = res.review_status || actionStatus;
+        updatedReviewedAt = res.reviewed_at || updatedReviewedAt;
+      }
+
       setSubmitSuccess(true);
       setIsEditingReview(false);
       setSelectedCase((prev) =>
         prev
           ? {
               ...prev,
-              review_status: res.review_status || actionStatus,
-              doctor_suggestion: res.doctor_suggestion || doctorSuggestion.trim(),
-              doctor_contact_info: res.doctor_contact_info || clinicContact.trim(),
-              doctor_final_grade: res.doctor_final_grade ?? finalGrade,
-              ai_overridden: res.ai_overridden ?? (finalGrade !== prev.icdr_grade),
-              reviewed_by_doctor_name: res.reviewed_by_doctor_name || currentUser?.full_name,
-              reviewed_at: res.reviewed_at || new Date().toISOString(),
+              review_status: updatedReviewStatus,
+              visit_status: actionStatus === 'PENDING_REVIEW' ? 'pending_review' : 'verified',
+              next_followup_date: nextFollowupDate || prev.next_followup_date,
+              recommended_action: recommendedAction.trim() || prev.recommended_action,
+              doctor_suggestion: doctorSuggestion.trim(),
+              doctor_contact_info: clinicContact.trim() || prev.doctor_contact_info,
+              doctor_final_grade: finalGrade,
+              ai_overridden: finalGrade !== baseGrade,
+              reviewed_by_doctor_name: currentUser?.full_name || prev.reviewed_by_doctor_name,
+              reviewed_at: updatedReviewedAt,
             }
           : prev
       );
@@ -820,26 +908,45 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="font-semibold text-white text-xs sm:text-sm truncate">
-                              {item.patient_name}
+                            <div className="flex items-center space-x-1.5 flex-wrap gap-y-0.5">
+                              {item.patient.patient_code && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-teal-300 border border-white/10">
+                                  {item.patient.patient_code}
+                                </span>
+                              )}
+                              <div className="font-semibold text-white text-xs sm:text-sm truncate">
+                                {item.patient_name}
+                              </div>
                             </div>
                             <div className="text-[11px] text-slate-400 mt-0.5 truncate">
                               {item.age ? `${item.age} yrs, ${item.gender} • ` : ''}
                               {item.eye_side}
+                              {item.visit_scans && item.visit_scans.length > 1 ? ' (OD + OS)' : ''}
                             </div>
                           </div>
 
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 whitespace-nowrap border ${
-                              item.icdr_grade === 0
-                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                                : item.icdr_grade <= 2
-                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                                : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
-                            }`}
-                          >
-                            Stage {item.icdr_grade}
-                          </span>
+                          <div className="flex flex-col items-end gap-1 shrink-0">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-semibold whitespace-nowrap border ${
+                                item.icdr_grade === 0
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                  : item.icdr_grade <= 2
+                                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                  : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                              }`}
+                            >
+                              Stage {item.icdr_grade}
+                            </span>
+                            {item.priority_level && PRIORITY_BADGES[item.priority_level] && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold border whitespace-nowrap ${
+                                  PRIORITY_BADGES[item.priority_level].cls
+                                }`}
+                              >
+                                {PRIORITY_BADGES[item.priority_level].label}
+                              </span>
+                            )}
+                          </div>
                         </div>
 
                         <div className="mt-2 pt-2 border-t border-white/5 flex items-center justify-between gap-2 text-[11px]">
@@ -924,6 +1031,11 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                   <div className="p-3.5 rounded-xl bg-slate-950/75 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center flex-wrap gap-2">
+                        {selectedCase.patient.patient_code && (
+                          <span className="px-2 py-0.5 rounded-md bg-teal-500/15 border border-teal-500/35 text-[11px] font-mono font-bold text-teal-300">
+                            {selectedCase.patient.patient_code}
+                          </span>
+                        )}
                         <h2 className="text-base font-semibold text-white tracking-tight">
                           {selectedCase.patient_name}
                         </h2>
@@ -933,8 +1045,21 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                           </span>
                         )}
                         <span className="px-2.5 py-0.5 rounded-full bg-slate-900 border border-teal-500/25 text-xs font-medium text-teal-300">
-                          {selectedCase.eye_side}
+                          {activeScan
+                            ? activeScan.eye_side === 'OD'
+                              ? 'Right Eye (OD)'
+                              : 'Left Eye (OS)'
+                            : selectedCase.eye_side}
                         </span>
+                        {selectedCase.priority_level && PRIORITY_BADGES[selectedCase.priority_level] && (
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                              PRIORITY_BADGES[selectedCase.priority_level].cls
+                            }`}
+                          >
+                            {PRIORITY_BADGES[selectedCase.priority_level].label} Priority
+                          </span>
+                        )}
                         {selectedCase.created_at && (
                           <span className="text-[11px] text-slate-400">
                             • {new Date(selectedCase.created_at).toLocaleString()}
@@ -943,14 +1068,42 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                       </div>
                       <p className="text-xs text-slate-400 mt-1 leading-snug">
                         History: <span className="text-slate-200">{selectedCase.patient.diabetes_history || 'Not specified'}</span>
+                        {selectedCase.patient.diabetes_years != null && (
+                          <> • DM: <span className="text-slate-200">{selectedCase.patient.diabetes_years} yrs</span></>
+                        )}
+                        {selectedCase.patient.blood_sugar && (
+                          <> • Sugar: <span className="text-slate-200">{selectedCase.patient.blood_sugar}</span></>
+                        )}
+                        {selectedCase.patient.blood_pressure && (
+                          <> • BP: <span className="text-slate-200">{selectedCase.patient.blood_pressure}</span></>
+                        )}
+                        {selectedCase.patient.address_or_village && (
+                          <> • Village: <span className="text-slate-200">{selectedCase.patient.address_or_village}</span></>
+                        )}
                         {selectedCase.patient.symptoms && (
                           <> • Symptoms: <span className="text-slate-200">{selectedCase.patient.symptoms}</span></>
                         )}
                       </p>
                     </div>
 
-                    {/* Direct Patient Contact Actions (Call, WhatsApp, Email) */}
+                    {/* Direct Patient Contact Actions & Live Clinic PDF Report */}
                     <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                      <a
+                        href={
+                          resolveAssetUrl(
+                            selectedCase.visit_id
+                              ? `/api/visits/${selectedCase.visit_id}/report.pdf`
+                              : `/api/v1/screenings/${selectedCase.record_id}/report.pdf`
+                          ) || '#'
+                        }
+                        target="_blank"
+                        rel="noreferrer"
+                        className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 text-xs font-semibold transition-colors"
+                        title="Open printable bilingual PDF report from PostgreSQL"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>Clinic PDF</span>
+                      </a>
                       {selectedCase.patient.phone ? (
                         <>
                           <a
@@ -988,6 +1141,41 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {/* Visit OD / OS Eye Switcher Tabs (from PostgreSQL retinal_scans) */}
+                  {selectedCase.visit_scans && selectedCase.visit_scans.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/70 border border-white/10">
+                      <span className="text-xs font-medium text-slate-300 flex items-center space-x-1.5">
+                        <Eye className="w-3.5 h-3.5 text-teal-400" />
+                        <span>Visit Scans ({selectedCase.visit_scans.length === 2 ? 'Bilateral OD + OS' : 'Single Eye'}):</span>
+                      </span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {selectedCase.visit_scans.map((scan) => {
+                          const isCurrent = (activeScan?.scan_id ?? selectedCase.scan_id) === scan.scan_id;
+                          return (
+                            <button
+                              key={scan.scan_id}
+                              type="button"
+                              onClick={() => handleSelectVisitScan(scan)}
+                              className={`px-3 py-1 rounded-lg border text-xs font-semibold flex items-center space-x-1.5 transition ${
+                                isCurrent
+                                  ? 'bg-teal-500/20 border-teal-400 text-white'
+                                  : 'bg-slate-900 border-white/10 text-slate-300 hover:text-white'
+                              }`}
+                            >
+                              <span>{scan.eye_side === 'OD' ? 'Right Eye (OD)' : 'Left Eye (OS)'}</span>
+                              <span className="font-mono text-[11px] text-sky-300">
+                                G{scan.doctor_override_grade ?? scan.ai_icdr_grade}
+                              </span>
+                              {scan.verified_at && (
+                                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Compact Retinal Viewer + AI Diagnostic Summary */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
@@ -1059,60 +1247,66 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                       </div>
 
                       {/* Compact Bounded Retinal Viewport */}
-                      <div
-                        onMouseDown={handleMouseDown}
-                        onMouseMove={handleMouseMove}
-                        onMouseUp={handleMouseUp}
-                        onMouseLeave={handleMouseLeave}
-                        className={`relative aspect-[4/3] max-h-[280px] w-full rounded-xl overflow-hidden bg-slate-950 border border-white/10 flex items-center justify-center select-none ${
-                          zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
-                        }`}
-                      >
-                        {viewLayer === 'normal' && selectedCase.raw_image_url ? (
-                          <img
-                            src={resolveAssetUrl(selectedCase.raw_image_url)}
-                            alt="Retinal Fundus"
-                            draggable={false}
-                            style={{
-                              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                              transition: isDragging ? 'none' : 'transform 0.15s ease-out',
-                            }}
-                            className="w-full h-full object-contain pointer-events-none"
-                          />
-                        ) : selectedCase.heatmap_image_url ? (
-                          <img
-                            src={resolveAssetUrl(selectedCase.heatmap_image_url)}
-                            alt="Grad-CAM Saliency"
-                            draggable={false}
-                            style={{
-                              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                              transition: isDragging ? 'none' : 'transform 0.15s ease-out',
-                            }}
-                            className="w-full h-full object-contain pointer-events-none"
-                          />
-                        ) : (
-                          <div className="text-slate-500 text-xs">No image asset available</div>
-                        )}
+                      {(() => {
+                        const rawUrl = activeScan?.original_image_url || selectedCase.raw_image_url;
+                        const heatmapUrl = activeScan?.gradcam_image_url || selectedCase.heatmap_image_url;
+                        return (
+                          <div
+                            onMouseDown={handleMouseDown}
+                            onMouseMove={handleMouseMove}
+                            onMouseUp={handleMouseUp}
+                            onMouseLeave={handleMouseLeave}
+                            className={`relative aspect-[4/3] max-h-[280px] w-full rounded-xl overflow-hidden bg-slate-950 border border-white/10 flex items-center justify-center select-none ${
+                              zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
+                            }`}
+                          >
+                            {viewLayer === 'normal' && rawUrl ? (
+                              <img
+                                src={resolveAssetUrl(rawUrl)}
+                                alt="Retinal Fundus"
+                                draggable={false}
+                                style={{
+                                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                                  transition: isDragging ? 'none' : 'transform 0.15s ease-out',
+                                }}
+                                className="w-full h-full object-contain pointer-events-none"
+                              />
+                            ) : heatmapUrl ? (
+                              <img
+                                src={resolveAssetUrl(heatmapUrl)}
+                                alt="Grad-CAM Saliency"
+                                draggable={false}
+                                style={{
+                                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                                  transition: isDragging ? 'none' : 'transform 0.15s ease-out',
+                                }}
+                                className="w-full h-full object-contain pointer-events-none"
+                              />
+                            ) : (
+                              <div className="text-slate-500 text-xs">No image asset available</div>
+                            )}
 
-                        {zoom > 1 && (
-                          <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-slate-950/85 backdrop-blur-md text-[11px] text-slate-200 border border-white/10 pointer-events-none">
-                            Drag to pan
+                            {zoom > 1 && (
+                              <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-slate-950/85 backdrop-blur-md text-[11px] text-slate-200 border border-white/10 pointer-events-none">
+                                Drag to pan
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
+                        );
+                      })()}
                     </div>
 
                     {/* Compact AI Diagnostic Summary */}
                     <div className="space-y-2.5 flex flex-col justify-between min-w-0">
                       <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 block">
-                        AI Diagnostic Summary
+                        AI Diagnostic Summary ({activeScan ? activeScan.eye_side : selectedCase.eye_side})
                       </span>
 
                       <div className="grid grid-cols-2 gap-2">
                         <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
                           <span className="text-slate-400 text-[11px] block">Model Grade</span>
                           <span className="font-semibold text-white text-xs sm:text-sm block leading-snug">
-                            Stage {selectedCase.icdr_grade} — {selectedCase.stage_label}
+                            Stage {activeScan?.ai_icdr_grade ?? selectedCase.icdr_grade} — {selectedCase.stage_label}
                           </span>
                         </div>
                         <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
@@ -1130,7 +1324,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                         <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
                           <span className="text-slate-400 text-[11px] block">Uncertainty Score</span>
                           <span className="font-semibold text-sky-300 text-xs sm:text-sm font-mono tabular-nums block">
-                            {selectedCase.entropy.toFixed(3)} ({selectedCase.entropy > 0.5 ? 'Elevated' : 'Low'})
+                            {(activeScan?.uncertainty_score ?? selectedCase.entropy).toFixed(3)}{' '}
+                            ({(activeScan?.uncertainty_score ?? selectedCase.entropy) > 0.5 ? 'Elevated' : 'Low'})
                           </span>
                         </div>
                       </div>
@@ -1147,38 +1342,45 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                       </div>
 
                       <div className="px-3 py-2 rounded-xl bg-slate-950/80 border border-white/10 text-xs text-slate-400 flex items-center justify-between gap-2">
-                        <span>Screening ID</span>
+                        <span>{activeScan?.scan_id ? `Visit #${selectedCase.visit_id || '-'} • Scan #${activeScan.scan_id}` : 'Screening ID'}</span>
                         <span className="font-mono text-slate-200 truncate">{selectedCase.record_id.slice(0, 14)}</span>
                       </div>
                     </div>
                   </div>
 
                   {/* Signed Summary Banner vs Evaluation & Sign-Off Form (Never stacked redundantly) */}
-                  {isCaseSignedOff(selectedCase) && !isEditingReview ? (
+                  {isCaseSignedOff(selectedCase, activeScan) && !isEditingReview ? (
                     <div className="p-4 rounded-xl bg-gradient-to-r from-emerald-950/50 via-teal-950/40 to-slate-900 border border-emerald-500/45 text-white shadow-md space-y-3.5 animate-fade-in">
                       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/20 pb-2.5">
                         <div className="flex items-center space-x-2">
                           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                           <span className="text-xs font-semibold text-emerald-300 uppercase tracking-wider">
-                            Clinically Verified & Signed
+                            Clinically Verified & Signed ({activeScan?.eye_side || selectedCase.eye_side})
                           </span>
-                          {selectedCase.ai_overridden || (decisionMode === 'override' && confirmedGrade !== selectedCase.icdr_grade) ? (
-                            <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/40">
-                              <Sparkles className="w-3 h-3 shrink-0" />
-                              <span>Overridden: Stage {selectedCase.doctor_final_grade ?? confirmedGrade}</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40">
-                              <Check className="w-3 h-3 shrink-0" />
-                              <span>AI Confirmed: Stage {selectedCase.doctor_final_grade ?? selectedCase.icdr_grade}</span>
-                            </span>
-                          )}
+                          {(() => {
+                            const aiG = activeScan?.ai_icdr_grade ?? selectedCase.icdr_grade;
+                            const ovG = activeScan?.doctor_override_grade ?? selectedCase.doctor_final_grade;
+                            const wasOverridden = (ovG != null && ovG !== aiG) || selectedCase.ai_overridden;
+                            return wasOverridden ? (
+                              <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/40">
+                                <Sparkles className="w-3 h-3 shrink-0" />
+                                <span>Overridden: Stage {ovG ?? confirmedGrade}</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40">
+                                <Check className="w-3 h-3 shrink-0" />
+                                <span>AI Confirmed: Stage {ovG ?? aiG}</span>
+                              </span>
+                            );
+                          })()}
                         </div>
 
                         <button
                           type="button"
                           onClick={() => {
-                            setDoctorSuggestion(selectedCase.doctor_suggestion || '');
+                            setDoctorSuggestion(activeScan?.doctor_notes || selectedCase.doctor_suggestion || '');
+                            setRecommendedAction(activeScan?.recommended_action || selectedCase.recommended_action || '');
+                            setNextFollowupDate(selectedCase.next_followup_date || '');
                             setClinicContact(selectedCase.doctor_contact_info || '');
                             setIsEditingReview(true);
                           }}
@@ -1206,16 +1408,39 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                         <div>
                           <span className="text-slate-400 text-[11px] block">Signed At</span>
                           <span className="text-slate-200 font-mono text-[11px]">
-                            {selectedCase.reviewed_at ? new Date(selectedCase.reviewed_at).toLocaleString() : new Date().toLocaleString()}
+                            {(activeScan?.verified_at || selectedCase.reviewed_at)
+                              ? new Date(activeScan?.verified_at || selectedCase.reviewed_at || '').toLocaleString()
+                              : new Date().toLocaleString()}
                           </span>
                         </div>
                       </div>
 
-                      {(selectedCase.doctor_suggestion || doctorSuggestion) && (
+                      {(activeScan?.recommended_action || selectedCase.recommended_action || selectedCase.next_followup_date) && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                          {(activeScan?.recommended_action || selectedCase.recommended_action) && (
+                            <div className="p-2.5 rounded-xl bg-slate-950/60 border border-white/10">
+                              <span className="text-slate-400 text-[11px] block">Recommended Action</span>
+                              <span className="text-teal-200 font-medium">
+                                {activeScan?.recommended_action || selectedCase.recommended_action}
+                              </span>
+                            </div>
+                          )}
+                          {selectedCase.next_followup_date && (
+                            <div className="p-2.5 rounded-xl bg-slate-950/60 border border-white/10">
+                              <span className="text-slate-400 text-[11px] block">Next Follow-Up Date</span>
+                              <span className="text-white font-mono">
+                                {selectedCase.next_followup_date}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {(activeScan?.doctor_notes || selectedCase.doctor_suggestion || doctorSuggestion) && (
                         <div className="p-3 rounded-xl bg-slate-950/60 border border-white/10 text-xs space-y-1">
                           <span className="text-slate-400 text-[11px] block">Doctor's Advice & Clinical Notes</span>
                           <p className="text-slate-100 leading-relaxed whitespace-pre-line">
-                            {selectedCase.doctor_suggestion || doctorSuggestion}
+                            {activeScan?.doctor_notes || selectedCase.doctor_suggestion || doctorSuggestion}
                           </p>
                         </div>
                       )}
@@ -1272,7 +1497,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                           <span className="text-xs font-medium text-slate-300">
                             Clinical Grading — AI Suggestion:{' '}
                             <span className="text-sky-300 font-semibold">
-                              Stage {selectedCase.icdr_grade} ({selectedCase.stage_label})
+                              Stage {activeScan?.ai_icdr_grade ?? selectedCase.icdr_grade} ({selectedCase.stage_label})
                             </span>
                           </span>
                           {decisionMode === 'override' && (
@@ -1287,7 +1512,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                             type="button"
                             onClick={() => {
                               setDecisionMode('agree');
-                              setConfirmedGrade(selectedCase.icdr_grade);
+                              setConfirmedGrade(activeScan?.ai_icdr_grade ?? selectedCase.icdr_grade);
                             }}
                             className={`py-2 px-3 rounded-xl border text-xs font-semibold transition-all flex items-center justify-center space-x-1.5 ${
                               decisionMode === 'agree'
@@ -1296,7 +1521,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                             }`}
                           >
                             <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                            <span>Agree with AI (Stage {selectedCase.icdr_grade})</span>
+                            <span>Agree with AI (Stage {activeScan?.ai_icdr_grade ?? selectedCase.icdr_grade})</span>
                           </button>
 
                           <button
@@ -1366,6 +1591,36 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                         </div>
                       </div>
 
+                      {/* Recommended Action + Next Follow-Up Date */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor="recommended-action-input" className="block text-xs font-medium text-slate-300 mb-1">
+                            Recommended Action
+                          </label>
+                          <input
+                            id="recommended-action-input"
+                            type="text"
+                            value={recommendedAction}
+                            onChange={(e) => setRecommendedAction(e.target.value)}
+                            placeholder="e.g. Dilated fundus exam / Anti-VEGF consult"
+                            className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/15 text-white text-xs placeholder-slate-500 focus:outline-none focus:border-teal-400"
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="next-followup-date" className="block text-xs font-medium text-slate-300 mb-1">
+                            Next Follow-Up Date
+                          </label>
+                          <input
+                            id="next-followup-date"
+                            type="date"
+                            value={nextFollowupDate}
+                            onChange={(e) => setNextFollowupDate(e.target.value)}
+                            className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/15 text-white text-xs focus:outline-none focus:border-teal-400"
+                          />
+                        </div>
+                      </div>
+
                       {/* 3 Aligned Quick Action Templates */}
                       <div className="space-y-1.5">
                         <span className="text-xs text-slate-300 font-medium block">Quick Action Templates</span>
@@ -1374,6 +1629,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                             type="button"
                             onClick={() => {
                               setActionStatus('URGENT_FOLLOWUP');
+                              setRecommendedAction('Urgent retina specialist referral (<72h)');
                               setDoctorSuggestion("High-risk retinal changes detected. Please visit an ophthalmologist within 72 hours for dilation and further treatment.");
                               setReviewFormError(null);
                             }}
@@ -1396,6 +1652,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                             type="button"
                             onClick={() => {
                               setActionStatus('REVIEWED');
+                              setRecommendedAction('Routine repeat retinal screening in 6 months');
                               setDoctorSuggestion("No immediate vision threat detected. Maintain steady blood sugar control and schedule a repeat retinal screening in 6 months.");
                               setReviewFormError(null);
                             }}
@@ -1418,6 +1675,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                             type="button"
                             onClick={() => {
                               setActionStatus('PENDING_REVIEW');
+                              setRecommendedAction('Recapture high-clarity fundus photograph');
                               setDoctorSuggestion("Image clarity is insufficient for final evaluation. Please recapture the retinal photograph in better lighting.");
                               setReviewFormError(null);
                             }}

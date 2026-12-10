@@ -62,11 +62,19 @@ async def analyze_retinal_image(
     patient_name: str = Form("Patient"),
     age: int = Form(55, ge=0, le=125),
     gender: str = Form("Female"),
-    eye_side: str = Form("RIGHT", pattern="^(RIGHT|LEFT|Right Eye \\(OD\\)|Left Eye \\(OS\\))$"),
+    eye_side: str = Form("RIGHT", pattern="^(RIGHT|LEFT|OD|OS|Right Eye \\(OD\\)|Left Eye \\(OS\\))$"),
     diabetes_history: str = Form("Not specified"),
     symptoms: Optional[str] = Form(None),
     patient_phone: Optional[str] = Form(None),
     patient_email: Optional[str] = Form(None),
+    patient_id: Optional[int] = Form(None),
+    visit_id: Optional[int] = Form(None),
+    address_or_village: Optional[str] = Form(None),
+    diabetes_years: Optional[float] = Form(None),
+    blood_sugar: Optional[str] = Form(None),
+    blood_pressure: Optional[str] = Form(None),
+    has_hypertension: bool = Form(False),
+    prior_eye_treatment: Optional[str] = Form(None),
     current_user: Optional[User] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
@@ -76,7 +84,7 @@ async def analyze_retinal_image(
     2. Runs OpenCV Image Quality Assessment (IQA Gate).
     3. Runs non-blocking PyTorch EfficientNet-B0 inference off the main event loop.
     4. Computes Grad-CAM explainability and segments microvascular anomalies.
-    5. Generates bilingual clinical PDF report and saves structured database records.
+    5. Persists normalized Patient/Visit/RetinalScan + bilingual PDF report to PostgreSQL.
     """
     if file.content_type and file.content_type not in ALLOWED_MIME_TYPES:
         raise HTTPException(
@@ -105,7 +113,15 @@ async def analyze_retinal_image(
             symptoms=symptoms,
             uploaded_by_id=current_user.id if current_user and hasattr(current_user, "id") else None,
             patient_phone=patient_phone,
-            patient_email=patient_email
+            patient_email=patient_email,
+            patient_id=patient_id,
+            visit_id=visit_id,
+            address_or_village=address_or_village,
+            diabetes_years=diabetes_years,
+            blood_sugar=blood_sugar,
+            blood_pressure=blood_pressure,
+            has_hypertension=has_hypertension,
+            prior_eye_treatment=prior_eye_treatment,
         )
         return result
     except ValueError as ve:
@@ -460,16 +476,22 @@ def get_screening_detail(
 
 @router.get("/{screening_id}/report.pdf", summary="Download Bilingual PDF Report")
 def download_screening_report(screening_id: str, db: Session = Depends(get_db)):
-    """Downloads clinical bilingual screening report in PDF format."""
-    screening = db.query(Screening).filter(Screening.id == screening_id).first()
+    """Generates and downloads the printable clinical PDF report directly from PostgreSQL."""
+    screening = db.query(Screening).filter(
+        or_(
+            Screening.record_id == str(screening_id),
+            cast(Screening.id, SqlString) == str(screening_id),
+        )
+    ).first()
     if not screening:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Screening not found.")
 
-    pdf_filename = f"RetinaVision_Report_{screening_id}.pdf"
+    target_id = screening.record_id or str(screening.id)
+    pdf_filename = f"RetinaVision_Report_{target_id}.pdf"
     pdf_path = REPORT_DIR / pdf_filename
 
-    if not pdf_path.exists():
-        PDFReportGenerator.generate_report(screening_id, pdf_filename, db=db)
+    # Always regenerate from live DB so verified OD/OS grades, notes & follow-up date stay current
+    PDFReportGenerator.generate_report(target_id, pdf_filename, db=db)
 
     return FileResponse(
         str(pdf_path),
