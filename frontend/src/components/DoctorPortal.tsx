@@ -2,9 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Stethoscope,
   AlertTriangle,
-  Clock,
   CheckCircle2,
-  Eye,
   Phone,
   MessageSquare,
   Search,
@@ -697,107 +695,33 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   // VIEW 1: ALL PATIENTS QUEUE PAGE (Default Screen when selectedVisitKey === null)
   // =========================================================================
   if (!selectedCase) {
+    const uncertainCount = allVisits.filter((v) => isVisitUncertain(v)).length;
+
     return (
-      <div className="w-full max-w-[1520px] mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5 animate-fade-in">
-        {/* Top Header & Compact Stats Bar */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl flex flex-col xl:flex-row xl:items-center justify-between gap-4">
-          <div className="flex items-center space-x-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-400 flex items-center justify-center shrink-0">
-              <Stethoscope className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center flex-wrap gap-2">
-                <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
-                  Doctor Cabin — Patient Queue
-                </h1>
-                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-300 border border-teal-500/30 whitespace-nowrap">
-                  {formatDoctorHeaderName(currentUser?.full_name)}
-                  {currentUser?.license_id ? ` • ${currentUser.license_id}` : ''}
-                </span>
-              </div>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Priority clinical worklist grouped per visit. High-risk and uncertain screenings appear first.
-              </p>
-            </div>
+      <div className="w-full max-w-[1520px] mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4 animate-fade-in">
+        {/* Clean Minimal Page Header */}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-400 flex items-center justify-center shrink-0">
+            <Stethoscope className="w-4 h-4" />
           </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setStatusFilter('PENDING_REVIEW')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
-                statusFilter === 'PENDING_REVIEW'
-                  ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                  : 'bg-slate-950/75 border-slate-800 text-slate-300 hover:border-amber-500/40'
-              }`}
-            >
-              <Clock className="w-3.5 h-3.5 text-amber-400" />
-              <span>Pending: {statsLoading ? '—' : stats.pending_reviews}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setStatusFilter('HIGH_RISK')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
-                statusFilter === 'HIGH_RISK'
-                  ? 'bg-rose-500/20 border-rose-400 text-rose-200'
-                  : 'bg-slate-950/75 border-slate-800 text-slate-300 hover:border-rose-500/40'
-              }`}
-            >
-              <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
-              <span>High Risk: {statsLoading ? '—' : stats.high_risk_cases}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setStatusFilter('REVIEWED')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
-                statusFilter === 'REVIEWED'
-                  ? 'bg-teal-500/20 border-teal-400 text-teal-200'
-                  : 'bg-slate-950/75 border-slate-800 text-slate-300 hover:border-teal-500/40'
-              }`}
-            >
-              <CheckCircle2 className="w-3.5 h-3.5 text-teal-400" />
-              <span>Verified: {statsLoading ? '—' : stats.completed_reviews}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setStatusFilter('ALL')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
-                statusFilter === 'ALL'
-                  ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                  : 'bg-slate-950/75 border-slate-800 text-slate-300 hover:border-sky-500/40'
-              }`}
-            >
-              <Eye className="w-3.5 h-3.5 text-sky-400" />
-              <span>Total Visits: {statsLoading ? '—' : stats.total_screenings}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                loadStats();
-                loadQueue();
-              }}
-              className="inline-flex items-center space-x-1.5 px-4 py-1.5 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:text-white transition"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>Refresh Queue</span>
-            </button>
-          </div>
+          <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
+            Doctor Cabin — Patient Queue
+          </h1>
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-300 border border-teal-500/30 whitespace-nowrap">
+            {formatDoctorHeaderName(currentUser?.full_name)}
+            {currentUser?.license_id ? ` • ${currentUser.license_id}` : ''}
+          </span>
         </div>
 
-        {/* Search & Filter Toolbar */}
-        <div className="p-4 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-lg flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          {/* Filter Tabs */}
+        {/* Unified Single-Row Control Bar: Filter Tabs with Live Counts + Search + Stage + Refresh */}
+        <div className="p-3.5 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-lg flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {[
-              { key: 'ALL', label: 'All' },
-              { key: 'PENDING_REVIEW', label: 'Pending' },
-              { key: 'HIGH_RISK', label: 'High Risk (Grade 3–4)' },
-              { key: 'UNCERTAIN', label: 'Uncertain / Review Needed' },
-              { key: 'REVIEWED', label: 'Verified' },
+              { key: 'ALL', label: `All Visits (${statsLoading ? '—' : stats.total_screenings})` },
+              { key: 'PENDING_REVIEW', label: `Pending (${statsLoading ? '—' : stats.pending_reviews})` },
+              { key: 'HIGH_RISK', label: `High Risk (${statsLoading ? '—' : stats.high_risk_cases})` },
+              { key: 'UNCERTAIN', label: `Uncertain (${statsLoading ? '—' : uncertainCount})` },
+              { key: 'REVIEWED', label: `Verified (${statsLoading ? '—' : stats.completed_reviews})` },
             ].map((tab) => {
               const active = statusFilter === tab.key;
               return (
@@ -805,7 +729,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                   key={tab.key}
                   type="button"
                   onClick={() => setStatusFilter(tab.key)}
-                  className={`px-3.5 py-2 rounded-xl border text-xs font-semibold transition whitespace-nowrap ${
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-semibold transition whitespace-nowrap ${
                     active
                       ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-sm'
                       : 'bg-slate-950/75 text-slate-300 border-slate-800 hover:text-white hover:border-slate-700'
@@ -817,22 +741,21 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
             })}
           </div>
 
-          {/* Search Input + ICDR Stage Filter */}
-          <div className="flex flex-col sm:flex-row gap-2.5 lg:w-[440px] shrink-0">
-            <div className="relative flex-1">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 xl:w-[460px] shrink-0">
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
               <input
                 type="text"
-                placeholder="Search by Patient ID, Name, or Phone..."
+                placeholder="Patient ID, Name, or Phone..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-teal-400"
+                className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-teal-400"
               />
             </div>
             <select
               value={gradeFilter}
               onChange={(e) => setGradeFilter(e.target.value)}
-              className="bg-slate-950 text-xs sm:text-sm text-white border border-slate-800 rounded-xl px-3 py-2 focus:outline-none focus:border-teal-400 shrink-0"
+              className="bg-slate-950 text-xs text-white border border-slate-800 rounded-xl px-2.5 py-1.5 focus:outline-none focus:border-teal-400 shrink-0"
             >
               <option value="ALL">All Stages</option>
               <option value="4">Grade 4 — Proliferative</option>
@@ -841,6 +764,18 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
               <option value="1">Grade 1 — Mild</option>
               <option value="0">Grade 0 — No DR</option>
             </select>
+            <button
+              type="button"
+              onClick={() => {
+                loadStats();
+                loadQueue();
+              }}
+              title="Refresh Queue"
+              aria-label="Refresh Queue"
+              className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 hover:text-white transition shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            </button>
           </div>
         </div>
 
@@ -851,19 +786,19 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
           </div>
         )}
 
-        {/* Full-Width Clean Patient Table / List Cards */}
+        {/* Full-Width Clean Patient Table */}
         <div className="rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl overflow-hidden">
           {loading ? (
             <div className="py-20 flex flex-col items-center justify-center text-slate-400 text-xs space-y-2.5">
               <RefreshCw className="w-6 h-6 animate-spin text-teal-400" />
-              <p>Loading priority patient queue from PostgreSQL...</p>
+              <p>Loading patient queue...</p>
             </div>
           ) : queue.length === 0 ? (
             <div className="py-20 px-6 flex flex-col items-center justify-center text-center text-slate-400 space-y-2">
               <CheckCircle2 className="w-10 h-10 text-teal-400/70" />
               <p className="text-base font-semibold text-white">No patient visits match this filter</p>
               <p className="text-xs max-w-md text-slate-400">
-                Clear filters or submit quality-checked OD/OS scans from Reception Desk to queue a patient visit here.
+                Clear filters or submit quality-checked OD/OS scans from Reception Desk to queue a visit.
               </p>
             </div>
           ) : (
@@ -874,7 +809,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                     <th className="py-3.5 px-5 font-semibold">Priority &amp; Status</th>
                     <th className="py-3.5 px-4 font-semibold">Patient Info</th>
                     <th className="py-3.5 px-4 font-semibold">Clinical Vitals</th>
-                    <th className="py-3.5 px-4 font-semibold">Eye Grades &amp; Conformal Set</th>
+                    <th className="py-3.5 px-4 font-semibold">Eye Grades</th>
                     <th className="py-3.5 px-5 font-semibold text-right">Action</th>
                   </tr>
                 </thead>
@@ -970,7 +905,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                         <td className="py-4 px-4 align-middle text-[11.5px] text-slate-300 whitespace-nowrap">
                           <div className="space-y-0.5">
                             <div>
-                              <span className="text-slate-500">DM Duration:</span>{' '}
+                              <span className="text-slate-500">Diabetes:</span>{' '}
                               <b className="text-white font-medium">
                                 {visitCase.patient.diabetes_years != null
                                   ? `${visitCase.patient.diabetes_years} yrs`
@@ -994,7 +929,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                           </div>
                         </td>
 
-                        {/* 4. Separate OD & OS Grades + Conformal Set */}
+                        {/* 4. Separate OD & OS Grades (Show Conformal brackets only when ambiguous > 1) */}
                         <td className="py-4 px-4 align-middle">
                           <div className="flex flex-wrap items-center gap-2">
                             {odInfo.present && (
@@ -1010,8 +945,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                                 <span>
                                   {odInfo.isRetake ? 'OD: Retake' : `OD: Grade ${odInfo.grade}`}
                                 </span>
-                                {!odInfo.isRetake && odInfo.predSet.length > 0 && (
-                                  <span className="text-[11px] text-slate-400">
+                                {!odInfo.isRetake && odInfo.predSet.length > 1 && (
+                                  <span className="text-[11px] text-amber-300">
                                     [{odInfo.predSet.join(', ')}]
                                   </span>
                                 )}
@@ -1032,8 +967,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                                 <span>
                                   {osInfo.isRetake ? 'OS: Retake' : `OS: Grade ${osInfo.grade}`}
                                 </span>
-                                {!osInfo.isRetake && osInfo.predSet.length > 0 && (
-                                  <span className="text-[11px] text-slate-400">
+                                {!osInfo.isRetake && osInfo.predSet.length > 1 && (
+                                  <span className="text-[11px] text-amber-300">
                                     [{osInfo.predSet.join(', ')}]
                                   </span>
                                 )}
@@ -1065,15 +1000,9 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
             </div>
           )}
 
-          {queue.length > 0 && (
-            <div className="px-5 py-3 bg-slate-950/60 border-t border-slate-800/80 text-[11px] text-slate-400 flex flex-wrap items-center justify-between gap-2">
-              <span>
-                Showing <b className="text-white">{queue.length}</b> patient{' '}
-                {queue.length === 1 ? 'visit' : 'visits'} (Priority Ordered)
-              </span>
-              <span className="text-slate-500">
-                🔴 High Risk (Grade 3–4) • 🟡 Review Needed / Uncertain • 🟢 Routine / Verified
-              </span>
+          {queue.length > 10 && (
+            <div className="px-5 py-2.5 bg-slate-950/60 border-t border-slate-800/80 text-[11px] text-slate-400">
+              {queue.length} visits
             </div>
           )}
         </div>
@@ -1209,7 +1138,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
               </span>
             )}
             <span>
-              Diabetes Duration:{' '}
+              Diabetes:{' '}
               <b className="text-slate-200 font-medium">
                 {selectedCase.patient.diabetes_years != null
                   ? `${selectedCase.patient.diabetes_years} yrs`
