@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, Any, Union
+from xml.sax.saxutils import escape
 
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
@@ -196,7 +197,17 @@ class PDFReportGenerator:
         # =====================================================================
         patient = screening_data.get("patient") or {}
         iqa = screening_data.get("iqa") or {}
-        iqa_passed = bool(iqa.get("passed", False))
+        raw_iqa_passed = bool(iqa.get("passed", screening_data.get("iqa_passed", False)))
+        quality_status = str(
+            screening_data.get("quality_status")
+            or iqa.get("status")
+            or ("PASS" if raw_iqa_passed else "RETAKE_BLUR")
+        ).upper()
+        quality_score = screening_data.get("quality_score")
+        if quality_score is None:
+            quality_score = iqa.get("score")
+        is_retake_required = (not raw_iqa_passed) or (quality_status != "PASS")
+        iqa_passed = not is_retake_required
 
         visit_id_val = screening_data.get("visit_id")
         visit_scans_rows = []
@@ -246,6 +257,15 @@ class PDFReportGenerator:
             vitals_parts.append("HTN: Yes")
         vitals_txt = " | ".join(vitals_parts) if vitals_parts else "Not recorded"
 
+        quality_gate_label = (
+            f"PASSED ({escape(quality_status)}"
+            + (f", Score: {float(quality_score):.2f}" if quality_score is not None else "")
+            + ")"
+            if iqa_passed
+            else f"<font color='#B45309'><b>Retake Required ({escape(quality_status)})</b></font>"
+            + (f" (Score: {float(quality_score):.2f})" if quality_score is not None else "")
+        )
+
         patient_data = [
             [
                 Paragraph(f"<b>Patient Code:</b> {patient_code_txt}", body_style),
@@ -260,7 +280,7 @@ class PDFReportGenerator:
             [
                 Paragraph(f"<b>Diabetes History:</b> {diab_yrs_txt}", body_style),
                 Paragraph(f"<b>Vitals:</b> {vitals_txt}", body_style),
-                Paragraph(f"<b>IQA Gate:</b> {'PASSED' if iqa_passed else 'RETAKE'} ({iqa.get('blur_score', 0):.1f})", body_style)
+                Paragraph(f"<b>IQA Gate:</b> {quality_gate_label}", body_style)
             ]
         ]
         patient_table = Table(patient_data, colWidths=[175, 195, 180])
@@ -276,6 +296,8 @@ class PDFReportGenerator:
         elements.append(patient_table)
         elements.append(Spacer(1, 8))
 
+        pred = screening_data.get("prediction") or {}
+
         # Resolve clinical triage metadata
         if not iqa_passed:
             triage = get_iqa_rejection_triage(
@@ -283,10 +305,51 @@ class PDFReportGenerator:
                 feedback=iqa.get("feedback", ""),
                 recapture_instructions=iqa.get("recapture_instructions", "")
             )
+            triage["grade_code"] = f"Retake Required ({quality_status})"
+            reason_txt = str(iqa.get("reason") or iqa.get("feedback") or triage.get("clinical_findings_en") or "Image failed quality gate.")
+            recapture_txt = str(iqa.get("recapture_instructions") or triage.get("action_en") or "Please recapture a clear, well-lit retinal photograph.")
+            triage["clinical_findings_en"] = reason_txt
+            triage["action_en"] = recapture_txt
         else:
-            pred = screening_data.get("prediction") or {}
-            grade = pred.get("predicted_grade", 0)
+            grade = screening_data.get("predicted_grade")
+            if grade is None:
+                grade = pred.get("predicted_grade", 0)
             triage = get_triage_info(grade)
+
+        # Resolve Conformal Prediction & Grounded Clinical Summary metadata (PASS scans only)
+        prediction_set = []
+        conformal_set_str = "N/A"
+        uncertainty_val = float(screening_data.get("uncertainty_score") or pred.get("uncertainty_score") or pred.get("entropy") or 0.0)
+        needs_review_flag = False
+        clinical_summary_data = None
+        if iqa_passed:
+            primary_g = screening_data.get("predicted_grade")
+            if primary_g is None:
+                primary_g = pred.get("predicted_grade", 0)
+            raw_set = screening_data.get("prediction_set")
+            if raw_set is None:
+                raw_set = pred.get("prediction_set")
+            if isinstance(raw_set, (list, tuple)) and len(raw_set) > 0:
+                prediction_set = [int(g) for g in raw_set]
+            elif primary_g is not None:
+                prediction_set = [int(primary_g)]
+            conformal_set_str = "{" + ", ".join(f"Grade {g}" for g in prediction_set) + "}" if prediction_set else "{}"
+            needs_review_flag = bool(
+                screening_data.get("needs_doctor_review")
+                if screening_data.get("needs_doctor_review") is not None
+                else pred.get(
+                    "needs_doctor_review",
+                    screening_data.get("requires_manual_doctor_review", pred.get("requires_manual_doctor_review", len(prediction_set) > 1)),
+                )
+            )
+
+            clinical_summary_data = screening_data.get("clinical_summary")
+            if not clinical_summary_data and screening_data.get("llm_clinical_summary"):
+                try:
+                    from app.ml.clinical_llm import parse_stored_clinical_summary
+                    clinical_summary_data = parse_stored_clinical_summary(screening_data.get("llm_clinical_summary"))
+                except Exception:
+                    clinical_summary_data = None
 
         # =====================================================================
         # 4. SYSTEMIC RISK STRATIFICATION & NEXT SCREENING INTERVAL
@@ -303,8 +366,8 @@ class PDFReportGenerator:
 
         triage_box = [
             [
-                Paragraph(f"<font color='white'><b>CLINICAL TRIAGE: {triage['grade_code']} — {triage['title_en'].upper()}</b></font>", ParagraphStyle("BadgeT", parent=bold_style, textColor=colors.white, fontSize=9.5)),
-                Paragraph(f"<font color='white'><b>REFERRAL PROTOCOL: {triage['urgency_label_en'].upper()}</b></font>", ParagraphStyle("BadgeU", parent=bold_style, textColor=colors.white, alignment=2, fontSize=9))
+                Paragraph(f"<font color='white'><b>CLINICAL TRIAGE: {escape(str(triage['grade_code']))} — {escape(str(triage['title_en']).upper())}</b></font>", ParagraphStyle("BadgeT", parent=bold_style, textColor=colors.white, fontSize=9.5)),
+                Paragraph(f"<font color='white'><b>REFERRAL PROTOCOL: {escape(str(triage['urgency_label_en']).upper())}</b></font>", ParagraphStyle("BadgeU", parent=bold_style, textColor=colors.white, alignment=2, fontSize=9))
             ]
         ]
         t_table = Table(triage_box, colWidths=[350, 200])
@@ -344,18 +407,30 @@ class PDFReportGenerator:
         # =====================================================================
         # 5. BILINGUAL (ENGLISH + HINDI) PATIENT EXPLANATIONS & ACTION PLAN
         # =====================================================================
+        clinical_obs_en = escape(str(triage.get("clinical_findings_en", "")))
+        clinical_obs_hi = escape(str(triage.get("clinical_findings_hi") or triage.get("title_hi", "")))
+        action_obs_en = escape(str(triage.get("action_en", "")))
+        action_obs_hi = escape(str(triage.get("action_hi") or triage.get("urgency_label_hi", "")))
+        patient_exp_en = escape(str(triage.get("patient_explanation_en", "")))
+        patient_exp_hi = escape(str(triage.get("patient_explanation_hi", "")))
+
+        obs_label_en = "Quality Gate Findings (English):" if not iqa_passed else "Clinical Observations (English):"
+        obs_label_hi = "गुणवत्ता जांच विवरण (Hindi):" if not iqa_passed else "नैदानिक विवरण (Hindi):"
+        act_label_en = "Recapture Instructions (English):" if not iqa_passed else "Recommended Clinical Protocol:"
+        act_label_hi = "पुनः स्कैन निर्देश (Hindi):" if not iqa_passed else "अनुशंसित परामर्श (Hindi):"
+
         findings_table = Table([
             [
-                Paragraph("<b>Clinical Observations (English):</b><br/>" + triage["clinical_findings_en"], body_style),
-                Paragraph("<b>नैदानिक विवरण (Hindi):</b><br/>" + triage["clinical_findings_hi"], hindi_style)
+                Paragraph(f"<b>{obs_label_en}</b><br/>" + clinical_obs_en, body_style),
+                Paragraph(f"<b>{obs_label_hi}</b><br/>" + clinical_obs_hi, hindi_style)
             ],
             [
-                Paragraph("<b>Recommended Clinical Protocol:</b><br/>" + triage["action_en"], body_style),
-                Paragraph("<b>अनुशंसित परामर्श (Hindi):</b><br/>" + triage["action_hi"], hindi_style)
+                Paragraph(f"<b>{act_label_en}</b><br/>" + action_obs_en, body_style),
+                Paragraph(f"<b>{act_label_hi}</b><br/>" + action_obs_hi, hindi_style)
             ],
             [
-                Paragraph("<b>Patient Explanation (English):</b><br/>" + triage["patient_explanation_en"], body_style),
-                Paragraph("<b>मरीज के लिए परामर्श (Hindi):</b><br/>" + triage["patient_explanation_hi"], hindi_style)
+                Paragraph("<b>Patient Explanation (English):</b><br/>" + patient_exp_en, body_style),
+                Paragraph("<b>मरीज के लिए परामर्श (Hindi):</b><br/>" + patient_exp_hi, hindi_style)
             ]
         ], colWidths=[275, 275])
         findings_table.setStyle(TableStyle([
@@ -373,11 +448,8 @@ class PDFReportGenerator:
         # =====================================================================
         # 6. MULTI-MODAL DIAGNOSTIC IMAGING & LESION MAPS
         # =====================================================================
-        elements.append(Paragraph("Multi-Modal Diagnostic Imaging & Explainability Maps", section_heading))
-
         raw_path = screening_data.get("raw_image_path")
         prep_path = screening_data.get("preprocessed_image_path")
-        pred = screening_data.get("prediction") or {}
         gradcam_path = pred.get("gradcam_path")
         mask_path = (screening_data.get("lesions") or {}).get("mask_path")
 
@@ -389,72 +461,139 @@ class PDFReportGenerator:
                     pass
             return Paragraph("Image<br/>Unavailable", body_style)
 
-        row_images = [
-            safe_image(raw_path),
-            safe_image(prep_path),
-            safe_image(gradcam_path),
-            safe_image(mask_path)
-        ]
-        row_labels = [
-            Paragraph("<div align='center'><b>1. Raw Fundus Photo</b></div>", body_style),
-            Paragraph("<div align='center'><b>2. Ben Graham CLAHE</b></div>", body_style),
-            Paragraph("<div align='center'><b>3. Grad-CAM Saliency</b></div>", body_style),
-            Paragraph("<div align='center'><b>4. Lesion Mask</b></div>", body_style)
-        ]
-
-        img_table = Table([row_images, row_labels], colWidths=[137, 137, 137, 137])
-        img_table.setStyle(TableStyle([
-            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('BOTTOMPADDING', (0, 0), (-1, 0), 2),
-            ('TOPPADDING', (0, 1), (-1, 1), 2),
-        ]))
-        elements.append(img_table)
-        elements.append(Spacer(1, 6))
-
-        # =====================================================================
-        # 7. LESION CANDIDATES & UNCERTAINTY METRICS
-        # =====================================================================
-        lesions = screening_data.get("lesions") or {}
-        probs = pred.get("class_probabilities", {})
-        prob_str = " | ".join([f"{k}: {v*100:.1f}%" for k, v in probs.items()]) if probs else "N/A (IQA Retake Required)"
-
-        ma_c = lesions.get("microaneurysm_count", lesions.get("microaneurysms", 0))
-        he_c = lesions.get("hemorrhage_count", lesions.get("hemorrhages", 0))
-        hard_ex_c = lesions.get("hard_exudate_count", lesions.get("hard_exudates", 0))
-        soft_ex_c = lesions.get("soft_exudate_count", lesions.get("soft_exudates", 0))
-
-        metrics_table = Table([
-            [
-                Paragraph("<b>Suspected Microvascular Biomarkers:</b>", bold_style),
-                Paragraph(f"• Microaneurysms: <b>{ma_c}</b>  • Hemorrhages: <b>{he_c}</b>  • Hard Exudates: <b>{hard_ex_c}</b>  • Soft Exudates: <b>{soft_ex_c}</b>", body_style)
-            ],
-            [
-                Paragraph("<b>5-Class ICDR Softmax Distribution:</b>", bold_style),
-                Paragraph(prob_str, body_style)
-            ],
-            [
-                Paragraph("<b>Model Provenance & Active Learning:</b>", bold_style),
-                Paragraph(f"{pred.get('model_provenance', 'EfficientNet-B0')} | Active Learning Dataset Tag: <b>Indore_Hub_v2</b> | Temp: {pred.get('temperature', 1.0):.2f}", body_style)
-            ],
-            [
-                Paragraph("<b>Bayesian Uncertainty & Safety Gate:</b>", bold_style),
-                Paragraph(
-                    f"Predictive Entropy: <b>{pred.get('uncertainty_score', pred.get('entropy', 0.0)):.3f}</b> (Safe Threshold: 0.500) | "
-                    f"Epistemic: <b>{pred.get('epistemic_uncertainty', 0.0):.3f}</b> | "
-                    f"Aleatoric: <b>{pred.get('aleatoric_uncertainty', 0.0):.3f}</b> | "
-                    f"Status: <b><font color='{'#D97706' if (screening_data.get('requires_manual_doctor_review') or pred.get('requires_manual_doctor_review')) else '#059669'}'>{'⚠️ MANUAL DOCTOR REVIEW REQUIRED' if (screening_data.get('requires_manual_doctor_review') or pred.get('requires_manual_doctor_review')) else 'Auto-Approved (Low Uncertainty)'}</font></b>",
-                    body_style
-                )
+        if not iqa_passed:
+            elements.append(Paragraph("Image Quality Gate Assessment (Retake Required)", section_heading))
+            score_str = f"{float(quality_score):.2f}" if quality_score is not None else "N/A"
+            retake_table = Table([
+                [
+                    safe_image(raw_path),
+                    Paragraph(
+                        f"<b>Quality Status:</b> <font color='#B45309'><b>Retake Required ({escape(quality_status)})</b></font><br/>"
+                        f"<b>Quality Score:</b> {score_str}<br/>"
+                        f"<b>Automated Screening Decision:</b> AI Diabetic Retinopathy grading skipped to prevent unreliable staging.<br/>"
+                        f"<b>Failure Reason:</b> {escape(str(triage.get('clinical_findings_en', 'Sub-optimal fundus clarity')))}<br/>"
+                        f"<b>Recapture Instructions:</b> {escape(str(triage.get('action_en', 'Capture a well-illuminated, focused fundus photo.')))}",
+                        body_style
+                    )
+                ]
+            ], colWidths=[140, 410])
+            retake_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#FFFBEB")),
+                ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor("#F59E0B")),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('TOPPADDING', (0, 0), (-1, -1), 6),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+                ('LEFTPADDING', (0, 0), (-1, -1), 8),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+            ]))
+            elements.append(retake_table)
+            elements.append(Spacer(1, 8))
+        else:
+            elements.append(Paragraph("Multi-Modal Diagnostic Imaging & Explainability Maps", section_heading))
+            row_images = [
+                safe_image(raw_path),
+                safe_image(prep_path),
+                safe_image(gradcam_path),
+                safe_image(mask_path)
             ]
-        ], colWidths=[185, 365])
-        metrics_table.setStyle(TableStyle([
-            ('LINEBELOW', (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
-            ('TOPPADDING', (0, 0), (-1, -1), 2.5),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 2.5),
-        ]))
-        elements.append(metrics_table)
-        elements.append(Spacer(1, 8))
+            row_labels = [
+                Paragraph("<div align='center'><b>1. Raw Fundus Photo</b></div>", body_style),
+                Paragraph("<div align='center'><b>2. Ben Graham CLAHE</b></div>", body_style),
+                Paragraph("<div align='center'><b>3. Grad-CAM Saliency</b></div>", body_style),
+                Paragraph("<div align='center'><b>4. Lesion Mask</b></div>", body_style)
+            ]
+
+            img_table = Table([row_images, row_labels], colWidths=[137, 137, 137, 137])
+            img_table.setStyle(TableStyle([
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('BOTTOMPADDING', (0, 0), (-1, 0), 2),
+                ('TOPPADDING', (0, 1), (-1, 1), 2),
+            ]))
+            elements.append(img_table)
+            elements.append(Spacer(1, 6))
+
+            # =====================================================================
+            # 7. LESION CANDIDATES, CONFORMAL PREDICTION & UNCERTAINTY METRICS
+            # =====================================================================
+            lesions = screening_data.get("lesions") or {}
+            probs = pred.get("class_probabilities", {})
+            prob_str = " | ".join([f"{k}: {v*100:.1f}%" for k, v in probs.items()]) if probs else "N/A"
+
+            ma_c = lesions.get("microaneurysm_count", lesions.get("microaneurysms", 0))
+            he_c = lesions.get("hemorrhage_count", lesions.get("hemorrhages", 0))
+            hard_ex_c = lesions.get("hard_exudate_count", lesions.get("hard_exudates", 0))
+            soft_ex_c = lesions.get("soft_exudate_count", lesions.get("soft_exudates", 0))
+
+            review_status_html = (
+                "<font color='#D97706'><b>YES — DOCTOR REVIEW REQUIRED</b></font>"
+                if needs_review_flag
+                else "<font color='#059669'><b>NO — HIGH CONFIDENCE</b></font>"
+            )
+
+            metrics_table = Table([
+                [
+                    Paragraph("<b>Suspected Microvascular Biomarkers:</b>", bold_style),
+                    Paragraph(f"• Microaneurysms: <b>{ma_c}</b>  • Hemorrhages: <b>{he_c}</b>  • Hard Exudates: <b>{hard_ex_c}</b>  • Soft Exudates: <b>{soft_ex_c}</b>", body_style)
+                ],
+                [
+                    Paragraph("<b>5-Class ICDR Softmax Distribution:</b>", bold_style),
+                    Paragraph(prob_str, body_style)
+                ],
+                [
+                    Paragraph("<b>Model Provenance & Active Learning:</b>", bold_style),
+                    Paragraph(f"{escape(str(pred.get('model_provenance', 'EfficientNet-B0')))} | Active Learning Dataset Tag: <b>Indore_Hub_v2</b> | Temp: {pred.get('temperature', 1.0):.2f}", body_style)
+                ],
+                [
+                    Paragraph("<b>Split Conformal Uncertainty & Safety Gate:</b>", bold_style),
+                    Paragraph(
+                        f"Conformal Set: <b>{escape(conformal_set_str)}</b> | "
+                        f"Uncertainty Score: <b>{uncertainty_val:.3f}</b> | "
+                        f"Needs Doctor Review: {review_status_html}",
+                        body_style
+                    )
+                ]
+            ], colWidths=[185, 365])
+            metrics_table.setStyle(TableStyle([
+                ('LINEBELOW', (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
+                ('TOPPADDING', (0, 0), (-1, -1), 2.5),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 2.5),
+            ]))
+            elements.append(metrics_table)
+            elements.append(Spacer(1, 8))
+
+            # =====================================================================
+            # 7B. GROUNDED CLINICAL SUMMARY (PASS SCANS)
+            # =====================================================================
+            if isinstance(clinical_summary_data, dict):
+                summary_source = "Local AI" if clinical_summary_data.get("source") == "local_llm" else "Clinical Protocol"
+                elements.append(Paragraph(f"Grounded Clinical Summary ({summary_source})", section_heading))
+                summary_rows = [
+                    [
+                        Paragraph("<b>Clinical Impression (Doctor):</b>", bold_style),
+                        Paragraph(escape(str(clinical_summary_data.get("clinical_impression", ""))), body_style),
+                    ],
+                    [
+                        Paragraph("<b>Patient Explanation:</b>", bold_style),
+                        Paragraph(escape(str(clinical_summary_data.get("patient_explanation", ""))), body_style),
+                    ],
+                    [
+                        Paragraph("<b>Recommended Next Step:</b>", bold_style),
+                        Paragraph(escape(str(clinical_summary_data.get("recommended_next_step", ""))), body_style),
+                    ],
+                ]
+                summary_table = Table(summary_rows, colWidths=[170, 380])
+                summary_table.setStyle(TableStyle([
+                    ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F0FDFA")),
+                    ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor("#99F6E4")),
+                    ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#CCFBF1")),
+                    ('TOPPADDING', (0, 0), (-1, -1), 4),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+                    ('LEFTPADDING', (0, 0), (-1, -1), 6),
+                    ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+                ]))
+                elements.append(summary_table)
+                elements.append(Spacer(1, 8))
 
         # =====================================================================
         # 8. CLINICIAN TELE-OPHTHALMOLOGY REVIEW & VERIFIED DIGITAL STAMP
@@ -496,22 +635,34 @@ class PDFReportGenerator:
                 Paragraph("<b>Uncertainty / Notes</b>", bold_style),
             ]]
             for sc in visit_scans_rows:
-                ai_lbl = (
-                    f"Retake Required ({sc.quality_status})"
-                    if getattr(sc, "quality_status", "PASS") != "PASS" or getattr(sc, "predicted_grade", sc.ai_icdr_grade) is None
-                    else f"Grade {sc.ai_icdr_grade} ({get_triage_info(sc.ai_icdr_grade)['grade_code']})"
-                )
-                ver_lbl = (
-                    f"Grade {sc.doctor_override_grade} {'(Overridden)' if sc.doctor_override_grade != sc.ai_icdr_grade else '(Confirmed)'}"
-                    if sc.doctor_override_grade is not None
-                    else ("Verified" if sc.verified_at else "Pending Doctor Review")
-                )
-                note_lbl = f"Entropy: {sc.uncertainty_score:.3f}" + (f" • {sc.doctor_notes}" if sc.doctor_notes else "")
+                sc_q_status = str(getattr(sc, "quality_status", None) or ("PASS" if getattr(sc, "image_quality_ok", True) else "RETAKE_BLUR")).upper()
+                sc_is_retake = sc_q_status != "PASS" or getattr(sc, "predicted_grade", sc.ai_icdr_grade) is None
+                if sc_is_retake:
+                    ai_lbl = f"Retake Required ({sc_q_status})"
+                    ver_lbl = "Retake Needed"
+                    q_sc = getattr(sc, "quality_score", None)
+                    note_lbl = f"Quality Score: {float(q_sc):.2f}" if q_sc is not None else "Image quality check failed"
+                    if sc.doctor_notes:
+                        note_lbl += f" • {sc.doctor_notes}"
+                else:
+                    ai_lbl = f"Grade {sc.ai_icdr_grade} ({get_triage_info(sc.ai_icdr_grade)['grade_code']})"
+                    ver_lbl = (
+                        f"Grade {sc.doctor_override_grade} {'(Overridden)' if sc.doctor_override_grade != sc.ai_icdr_grade else '(Confirmed)'}"
+                        if sc.doctor_override_grade is not None
+                        else ("Verified" if sc.verified_at else "Pending Doctor Review")
+                    )
+                    sc_set = getattr(sc, "prediction_set", None) or [sc.ai_icdr_grade]
+                    sc_set_str = "{" + ", ".join(f"Grade {g}" for g in sc_set) + "}"
+                    sc_review = "Yes" if getattr(sc, "needs_doctor_review", sc.is_uncertain) else "No"
+                    note_lbl = (
+                        f"Conformal Set: {sc_set_str} • Uncertainty: {float(sc.uncertainty_score or 0.0):.3f} • Review Needed: {sc_review}"
+                        + (f" • {sc.doctor_notes}" if sc.doctor_notes else "")
+                    )
                 eye_rows.append([
-                    Paragraph(f"<b>{sc.eye_side}</b>", body_style),
-                    Paragraph(ai_lbl, body_style),
-                    Paragraph(ver_lbl, body_style),
-                    Paragraph(note_lbl, body_style),
+                    Paragraph(f"<b>{escape(str(sc.eye_side))}</b>", body_style),
+                    Paragraph(escape(ai_lbl), body_style),
+                    Paragraph(escape(ver_lbl), body_style),
+                    Paragraph(escape(note_lbl), body_style),
                 ])
             eyes_table = Table(eye_rows, colWidths=[45, 130, 145, 230])
             eyes_table.setStyle(TableStyle([

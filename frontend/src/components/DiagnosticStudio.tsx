@@ -28,6 +28,7 @@ interface DiagnosticStudioProps {
   onOpenReview: () => void;
   onOpenReport: () => void;
   onUpdateScreening?: (updated: ScreeningDetail) => void;
+  onRetakeScan?: (eyeSide?: ScreeningDetail['eye_side']) => void;
 }
 
 const STAGE_META: Record<
@@ -133,6 +134,7 @@ export const DiagnosticStudio: React.FC<DiagnosticStudioProps> = ({
   onOpenReview,
   onOpenReport,
   onUpdateScreening,
+  onRetakeScan,
 }) => {
   const [isReviewModalOpen, setIsReviewModalOpen] = useState(false);
   const [screeningData, setScreeningData] = useState<ScreeningDetail>(screening);
@@ -247,24 +249,118 @@ export const DiagnosticStudio: React.FC<DiagnosticStudioProps> = ({
     };
   }, [lesionMaskUrl]);
 
-  // Quality Guard: hide diagnosis & show clear retake card if photo failed quality check
-  if (iqa?.passed === false || screeningData.iqa_passed === false) {
+  const resolvedQualityStatus = String(
+    screeningData.quality_status ||
+      iqa?.status ||
+      (iqa?.passed === false || screeningData.iqa_passed === false ? 'RETAKE_BLUR' : 'PASS')
+  ).toUpperCase();
+
+  const isRetakeRequired =
+    resolvedQualityStatus !== 'PASS' ||
+    iqa?.passed === false ||
+    screeningData.iqa_passed === false;
+
+  const resolvedQualityScore =
+    typeof screeningData.quality_score === 'number'
+      ? screeningData.quality_score
+      : typeof iqa?.score === 'number'
+      ? iqa.score
+      : null;
+
+  const RETAKE_CAUSE_META: Record<string, { label: string; guidance: string }> = {
+    RETAKE_BLUR: {
+      label: 'Image Blurry',
+      guidance: 'Focus lock was soft or camera movement blurred retinal vessels. Clean the lens, stabilize head rest, and refocus before recapturing.',
+    },
+    RETAKE_DARK: {
+      label: 'Too Dark / Underexposed',
+      guidance: 'Insufficient fundus illumination or small pupil aperture. Dim ambient glare, allow pupil dilation/alignment, and increase flash brightness.',
+    },
+    RETAKE_GLARE: {
+      label: 'Overexposed / Glare',
+      guidance: 'Strong corneal reflection or flash washout obscured the macula. Adjust camera angle slightly and reduce illumination intensity.',
+    },
+  };
+
+  // Quality Guard: hide DR grade, Grad-CAM, & clinical summary when retake is required
+  if (isRetakeRequired) {
+    const causeMeta = RETAKE_CAUSE_META[resolvedQualityStatus] || {
+      label: 'Quality Check Failed',
+      guidance: 'The captured photo did not meet diagnostic clarity standards. Please recapture a clear, centered fundus photograph.',
+    };
+    const scoreDisplay =
+      resolvedQualityScore !== null
+        ? `${resolvedQualityScore.toFixed(2)} (${Math.round(resolvedQualityScore * 100)}%)`
+        : iqa?.blur_score
+        ? `Sharpness ${iqa.blur_score.toFixed(1)}`
+        : 'Below threshold';
+
     return (
-      <div className="min-h-[380px] glass-panel p-8 border-2 border-rose-500/60 bg-rose-950/35 rounded-2xl shadow-xl flex flex-col items-center justify-center text-center space-y-4 pop-in">
-        <div className="w-14 h-14 rounded-2xl bg-rose-900/60 border border-rose-500/70 flex items-center justify-center text-rose-300">
-          <AlertTriangle className="w-7 h-7 text-rose-400" />
+      <div className="min-h-[340px] glass-panel p-6 sm:p-8 border border-amber-500/45 bg-[#0f172a]/95 rounded-2xl shadow-xl flex flex-col items-center justify-center text-center space-y-5 pop-in">
+        <div className="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-300">
+          <AlertTriangle className="w-7 h-7 text-amber-400" />
         </div>
-        <div className="max-w-lg space-y-2">
-          <h3 className="font-bold text-base sm:text-lg text-rose-200">
-            Photo Quality Check Failed — Retake Needed
+
+        <div className="max-w-lg space-y-2.5">
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-[11px] font-mono font-bold text-amber-300">
+              {resolvedQualityStatus}
+            </span>
+            <span className="px-2.5 py-0.5 rounded-full bg-slate-900 border border-white/10 text-[11px] font-mono text-slate-300">
+              Quality Score: {scoreDisplay}
+            </span>
+          </div>
+
+          <h3 className="font-bold text-base sm:text-lg text-white">
+            Retake Required — {causeMeta.label}
           </h3>
-          <p className="text-xs sm:text-sm text-rose-200/90 leading-relaxed">
-            This photo is too blurry, dark, or unclear for a reliable check. Please capture a clear, well-lit retinal photo.
+
+          <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+            {iqa?.reason || iqa?.recapture_instructions || causeMeta.guidance}
           </p>
         </div>
+
+        {onRetakeScan && (
+          <button
+            type="button"
+            onClick={() => onRetakeScan(screeningData.eye_side)}
+            className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs sm:text-sm transition shadow-lg shadow-sky-500/20"
+          >
+            <RotateCcw className="w-4 h-4 shrink-0" />
+            <span>Retake Scan ({formatEyeSideLabel(screeningData.eye_side, lang)})</span>
+          </button>
+        )}
       </div>
     );
   }
+
+  const aiPrimaryGrade =
+    screeningData.predicted_grade ?? pred?.predicted_grade ?? 0;
+
+  const predictionSet: number[] =
+    Array.isArray(screeningData.prediction_set) && screeningData.prediction_set.length > 0
+      ? screeningData.prediction_set
+      : Array.isArray(pred?.prediction_set) && pred.prediction_set.length > 0
+      ? pred.prediction_set
+      : [aiPrimaryGrade];
+
+  const uncertaintyScore =
+    typeof screeningData.uncertainty_score === 'number'
+      ? screeningData.uncertainty_score
+      : typeof pred?.uncertainty_score === 'number'
+      ? pred.uncertainty_score
+      : pred?.entropy ?? 0;
+
+  const needsDoctorReview = Boolean(
+    screeningData.needs_doctor_review ??
+      pred?.needs_doctor_review ??
+      screeningData.requires_manual_doctor_review ??
+      pred?.requires_manual_doctor_review ??
+      predictionSet.length > 1
+  );
+
+  const clinicalSummary = screeningData.clinical_summary ?? null;
+  const isHighConfidence = predictionSet.length === 1 && !needsDoctorReview;
 
   const currentGrade = Math.min(
     4,
@@ -778,6 +874,27 @@ export const DiagnosticStudio: React.FC<DiagnosticStudioProps> = ({
               </span>
             </div>
 
+            {/* Conformal Uncertainty Badge */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              {isHighConfidence ? (
+                <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>High Confidence</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Doctor Review Required — Possible Grades: [{predictionSet.join(', ')}]
+                  </span>
+                </span>
+              )}
+
+              <span className="text-[11px] font-mono text-slate-300 bg-slate-950/70 px-2.5 py-1 rounded-lg border border-white/10">
+                Conformal Set: [{predictionSet.join(', ')}] • Uncertainty: {uncertaintyScore.toFixed(3)}
+              </span>
+            </div>
+
             {/* Clean 0-4 Stage Bar */}
             <div className="pt-2 space-y-2">
               <div className="flex items-center justify-between text-xs text-slate-300">
@@ -809,6 +926,49 @@ export const DiagnosticStudio: React.FC<DiagnosticStudioProps> = ({
             </div>
           </div>
 
+          {/* Compact Clinical Summary Card */}
+          {clinicalSummary && (
+            <div className="glass-panel p-5 rounded-2xl border border-sky-500/20 bg-[#0a1324]/90 shadow-xl space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center space-x-2">
+                  <Stethoscope className="w-4 h-4 text-sky-400 shrink-0" />
+                  <h3 className="font-bold text-sm text-white">Clinical Summary</h3>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-900 text-slate-300 border border-white/10">
+                  {clinicalSummary.source === 'local_llm' ? 'Local AI' : 'Clinical Protocol'}
+                </span>
+              </div>
+
+              <div className="space-y-2.5 text-xs">
+                <div className="p-3 rounded-xl bg-slate-950/75 border border-white/10 space-y-1">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300 block">
+                    Clinical Impression (Doctor)
+                  </span>
+                  <p className="text-slate-200 leading-relaxed">
+                    {clinicalSummary.clinical_impression}
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-950/75 border border-white/10 space-y-1">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300 block">
+                    Patient Explanation
+                  </span>
+                  <p className="text-slate-200 leading-relaxed">
+                    {clinicalSummary.patient_explanation}
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-950/75 border border-white/10 space-y-1">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-300 block">
+                    Recommended Next Step
+                  </span>
+                  <p className="text-slate-200 leading-relaxed">
+                    {clinicalSummary.recommended_next_step}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Card 2: Simple Findings Summary (2x2 Non-Overlapping Grid) */}
           <div className="glass-panel p-5 rounded-2xl border border-sky-500/20 bg-[#0a1324]/90 shadow-xl space-y-3.5">
@@ -941,6 +1101,14 @@ export const DiagnosticStudio: React.FC<DiagnosticStudioProps> = ({
             <div className="flex justify-between gap-2">
               <span className="text-slate-400">Model Confidence</span>
               <span className="font-mono font-bold text-sky-300">{Math.round((pred?.confidence ?? 0) * 100)}%</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Conformal Prediction Set</span>
+              <span className="font-mono font-bold text-white">[{predictionSet.join(', ')}]</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Normalized Uncertainty</span>
+              <span className="font-mono text-white">{uncertaintyScore.toFixed(3)}</span>
             </div>
             <div className="flex justify-between gap-2">
               <span className="text-slate-400">Inference Time</span>

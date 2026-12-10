@@ -260,3 +260,86 @@ def test_screening_service_persists_llm_summary_on_pass_and_skips_on_retake(monk
     finally:
         db.close()
 
+
+def test_pdf_report_conformal_clinical_summary_and_retake_guard():
+    """Verifies generated clinic PDF renders conformal set + 3-part clinical summary on PASS
+    and labels RETAKE_* scans as Retake Required without fake grades."""
+    import pypdf
+    from app.core.report_generator import PDFReportGenerator
+
+    init_db()
+    generated_pdfs = []
+    db = SessionLocal()
+    try:
+        sample_path = BACKEND_DIR.parent / "frontend" / "public" / "samples" / "sample_severe_grade3.jpg"
+        service = ScreeningService()
+        res_pass = service.process_screening(
+            db=db,
+            image_bytes=sample_path.read_bytes(),
+            patient_name="PDF Conformal Verify",
+            age=58,
+            gender="Male",
+            eye_side="RIGHT",
+        )
+        assert res_pass["quality_status"] == "PASS"
+
+        # Verify custom ambiguous conformal set + 3-part summary render accurately on PASS PDF
+        pass_payload = dict(res_pass)
+        pass_payload["predicted_grade"] = 2
+        pass_payload["prediction_set"] = [2, 3]
+        pass_payload["uncertainty_score"] = 0.58
+        pass_payload["needs_doctor_review"] = True
+        pass_payload["clinical_summary"] = {
+            "clinical_impression": "Moderate-to-severe NPDR uncertainty requiring specialist review (<72h).",
+            "patient_explanation": "Changes spotted in retinal vessels; a specialist check will confirm the stage.",
+            "recommended_next_step": "Schedule ophthalmologist dilated exam within 1-2 weeks.",
+            "source": "local_llm",
+        }
+        pass_pdf_path = PDFReportGenerator.generate_report(
+            pass_payload,
+            output_filename="test_pass_conformal_report.pdf",
+            db=db,
+        )
+        generated_pdfs.append(pass_pdf_path)
+
+        pass_reader = pypdf.PdfReader(pass_pdf_path)
+        pass_text = "\n".join(page.extract_text() or "" for page in pass_reader.pages)
+        assert "{Grade 2, Grade 3}" in pass_text
+        assert "0.580" in pass_text
+        assert "DOCTOR REVIEW REQUIRED" in pass_text
+        assert "Grounded Clinical Summary (Local AI)" in pass_text
+        assert "Moderate-to-severe NPDR uncertainty requiring specialist review" in pass_text
+        assert "Changes spotted in retinal vessels" in pass_text
+        assert "Schedule ophthalmologist dilated exam within 1-2 weeks." in pass_text
+
+        # Verify RETAKE_BLUR PDF prints Retake Required (RETAKE_BLUR) and skips fake DR grades
+        blurry_path = BACKEND_DIR.parent / "frontend" / "public" / "samples" / "sample_blurry_fail.jpg"
+        res_blur = service.process_screening(
+            db=db,
+            image_bytes=blurry_path.read_bytes(),
+            patient_name="PDF Retake Verify",
+            age=52,
+            gender="Female",
+            eye_side="LEFT",
+        )
+        assert res_blur["quality_status"] == "RETAKE_BLUR"
+        retake_pdf_path = PDFReportGenerator.generate_report(
+            res_blur["record_id"],
+            output_filename="test_retake_blur_report.pdf",
+            db=db,
+        )
+        generated_pdfs.append(retake_pdf_path)
+
+        retake_reader = pypdf.PdfReader(retake_pdf_path)
+        retake_text = "\n".join(page.extract_text() or "" for page in retake_reader.pages)
+        assert "Retake Required (RETAKE_BLUR)" in retake_text
+        assert "Split Conformal Uncertainty" not in retake_text
+        assert "Grounded Clinical Summary" not in retake_text
+        assert "Grade 0 (" not in retake_text
+        assert "Grade 2 (" not in retake_text
+    finally:
+        db.close()
+        for pdf_file in generated_pdfs:
+            Path(pdf_file).unlink(missing_ok=True)
+
+

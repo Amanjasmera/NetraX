@@ -329,22 +329,14 @@ export default function App() {
     setIqaRejection(null);
     try {
       const result = await uploadAndAnalyzeScreening(formData);
-      const isPassed = Boolean(result.iqa?.passed && result.iqa_passed !== false);
-      if (!isPassed) {
-        setActiveScreening(null);
-        setIqaRejection(
-          "Quality Check Failed: Retinal Scan Unreadable / Non-Retinal. Image rejected due to severe blur, low illumination, or non-retinal artifact. Diagnosis stopped to prevent medical misdiagnosis. Please capture a clear fundus photo."
-        );
-      } else {
-        setActiveScreening(result);
-        setIqaRejection(null);
-        setActivePatient((prev) => ({
-          ...prev,
-          patientId: typeof result.patient?.id === 'number' ? result.patient.id : prev.patientId,
-          patientCode: result.patient?.patient_code || prev.patientCode,
-          visitId: result.visit_id ?? prev.visitId,
-        }));
-      }
+      setActiveScreening(result);
+      setIqaRejection(null);
+      setActivePatient((prev) => ({
+        ...prev,
+        patientId: typeof result.patient?.id === 'number' ? result.patient.id : prev.patientId,
+        patientCode: result.patient?.patient_code || prev.patientCode,
+        visitId: result.visit_id ?? prev.visitId,
+      }));
 
       if (activeTab === 'intake') {
         setActiveTab('studio');
@@ -381,15 +373,7 @@ export default function App() {
       setError(null);
       setIqaRejection(null);
       const detail = await getScreeningDetail(id);
-      const isPassed = Boolean(detail.iqa?.passed && detail.iqa_passed !== false);
-      if (!isPassed) {
-        setActiveScreening(null);
-        setIqaRejection(
-          "Quality Check Failed: Retinal Scan Unreadable / Non-Retinal. Image rejected due to severe blur, low illumination, or non-retinal artifact. Diagnosis stopped to prevent medical misdiagnosis. Please capture a clear fundus photo."
-        );
-      } else {
-        setActiveScreening(detail);
-      }
+      setActiveScreening(detail);
       setActiveTab('studio');
     } catch (e: any) {
       setError(e.message || 'Failed to load screening detail');
@@ -561,7 +545,7 @@ export default function App() {
                   </p>
                 </div>
               </div>
-            ) : (activeScreening && (activeScreening.iqa?.passed && activeScreening.iqa_passed !== false)) || iqaRejection ? (
+            ) : activeScreening || iqaRejection ? (
               <div className="space-y-5">
                 {/* Compact New Scan Bar */}
                 <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-[#0a1324]/80 border border-white/10">
@@ -654,6 +638,28 @@ export default function App() {
                       onUpdateScreening={(updated) => {
                         setActiveScreening(updated);
                         listScreenings(1, 50).then((res) => setScreeningsList(res.items));
+                      }}
+                      onRetakeScan={(failedEyeSide) => {
+                        const normalized = String(failedEyeSide || '').toUpperCase();
+                        const nextSide: 'RIGHT' | 'LEFT' =
+                          normalized === 'LEFT' || normalized === 'OS' || normalized.includes('LEFT')
+                            ? 'LEFT'
+                            : normalized === 'RIGHT' || normalized === 'OD' || normalized.includes('RIGHT')
+                            ? 'RIGHT'
+                            : activePatient.eyeSide;
+                        setActivePatient((prev) => ({
+                          ...prev,
+                          patientId:
+                            typeof activeScreening.patient?.id === 'number'
+                              ? activeScreening.patient.id
+                              : prev.patientId,
+                          patientCode: activeScreening.patient?.patient_code || prev.patientCode,
+                          visitId: activeScreening.visit_id ?? prev.visitId,
+                          eyeSide: nextSide,
+                        }));
+                        setActiveScreening(null);
+                        setIqaRejection(null);
+                        setShowStudioUploader(true);
                       }}
                     />
                   )

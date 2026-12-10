@@ -24,13 +24,26 @@ export interface Patient {
   symptoms?: string;
 }
 
+export type QualityStatus = 'PASS' | 'RETAKE_BLUR' | 'RETAKE_DARK' | 'RETAKE_GLARE';
+
+export interface ClinicalSummary {
+  clinical_impression: string;
+  patient_explanation: string;
+  recommended_next_step: string;
+  source: 'local_llm' | 'template_fallback' | string;
+}
+
 export interface IqaResult {
   passed: boolean;
+  status?: QualityStatus | string;
+  score?: number;
+  reason?: string;
   error_codes: string[];
   blur_score: number;
   illumination_score: number;
   contrast_score: number;
   fov_score?: number;
+  glare_pct?: number;
   feedback: string;
   recapture_instructions: string;
 }
@@ -42,6 +55,8 @@ export interface Prediction {
   class_probabilities: Record<string, number>;
   entropy: number;
   uncertainty_score?: number;
+  prediction_set?: number[];
+  needs_doctor_review?: boolean;
   requires_manual_doctor_review?: boolean;
   epistemic_uncertainty?: number;
   aleatoric_uncertainty?: number;
@@ -94,13 +109,20 @@ export interface ScreeningDetail {
   heatmap_image_url?: string;
   iqa: IqaResult;
   iqa_passed?: boolean;
+  quality_status?: QualityStatus | string;
+  quality_score?: number;
+  predicted_grade?: number | null;
+  prediction_set?: number[];
   prediction?: Prediction;
   lesions?: LesionSummary;
   doctor_review?: DoctorReview;
   referral_urgency: ReferralUrgency;
   status: string;
   uncertainty_score?: number;
+  needs_doctor_review?: boolean;
   requires_manual_doctor_review?: boolean;
+  llm_clinical_summary?: string | null;
+  clinical_summary?: ClinicalSummary | null;
   created_at: string;
   report_pdf_url?: string;
   systemic_risk?: string;
@@ -263,9 +285,16 @@ export interface DoctorQueueScanItem {
   original_image_url?: string | null;
   gradcam_image_url?: string | null;
   image_quality_ok: boolean;
+  quality_status?: QualityStatus | string;
+  quality_score?: number;
   ai_icdr_grade: number;
+  predicted_grade?: number | null;
+  prediction_set?: number[];
   uncertainty_score: number;
   is_uncertain: boolean;
+  needs_doctor_review?: boolean;
+  llm_clinical_summary?: string | null;
+  clinical_summary?: ClinicalSummary | null;
   doctor_id?: number | null;
   doctor_override_grade?: number | null;
   doctor_notes?: string | null;
@@ -284,6 +313,14 @@ export interface DoctorQueueItem {
   next_followup_date?: string | null;
   recommended_action?: string | null;
   is_uncertain?: boolean;
+  quality_status?: QualityStatus | string;
+  quality_score?: number;
+  predicted_grade?: number | null;
+  prediction_set?: number[];
+  uncertainty_score?: number;
+  needs_doctor_review?: boolean;
+  llm_clinical_summary?: string | null;
+  clinical_summary?: ClinicalSummary | null;
   patient: DoctorQueuePatient;
   patient_name: string;
   age?: number | null;

@@ -895,6 +895,15 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                     const isSelected = selectedCase?.record_id === item.record_id;
                     const isPending = item.review_status === 'PENDING_REVIEW';
                     const isCompleted = item.review_status === 'REVIEWED' || item.review_status === 'URGENT_FOLLOWUP';
+                    const qStatus = (item.quality_status || 'PASS').toUpperCase();
+                    const isRetakeItem = qStatus !== 'PASS' || item.predicted_grade === null;
+                    const predSet =
+                      Array.isArray(item.prediction_set) && item.prediction_set.length > 0
+                        ? item.prediction_set
+                        : isRetakeItem
+                        ? []
+                        : [item.icdr_grade];
+                    const reviewNeeded = Boolean(item.needs_doctor_review ?? item.is_uncertain ?? predSet.length > 1);
 
                     return (
                       <div
@@ -926,26 +935,50 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                           </div>
 
                           <div className="flex flex-col items-end gap-1 shrink-0">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[11px] font-semibold whitespace-nowrap border ${
-                                item.icdr_grade === 0
-                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                                  : item.icdr_grade <= 2
-                                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                                  : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
-                              }`}
-                            >
-                              Stage {item.icdr_grade}
-                            </span>
-                            {item.priority_level && PRIORITY_BADGES[item.priority_level] && (
-                              <span
-                                className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold border whitespace-nowrap ${
-                                  PRIORITY_BADGES[item.priority_level].cls
-                                }`}
-                              >
-                                {PRIORITY_BADGES[item.priority_level].label}
+                            {isRetakeItem ? (
+                              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold whitespace-nowrap border bg-amber-500/15 text-amber-300 border-amber-500/40">
+                                {qStatus}
                               </span>
+                            ) : (
+                              <div className="flex items-center gap-1 flex-wrap justify-end">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[11px] font-semibold whitespace-nowrap border ${
+                                    item.icdr_grade === 0
+                                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                      : item.icdr_grade <= 2
+                                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                      : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                                  }`}
+                                >
+                                  Stage {item.icdr_grade}
+                                </span>
+                                {predSet.length > 0 && (
+                                  <span
+                                    className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-slate-900 text-sky-300 border border-sky-500/30 whitespace-nowrap"
+                                    title="Split Conformal Prediction Set"
+                                  >
+                                    Set [{predSet.join(', ')}]
+                                  </span>
+                                )}
+                              </div>
                             )}
+
+                            <div className="flex items-center gap-1 flex-wrap justify-end">
+                              {reviewNeeded && !isRetakeItem && (
+                                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold border whitespace-nowrap bg-amber-500/20 text-amber-200 border-amber-400/50">
+                                  Review Needed
+                                </span>
+                              )}
+                              {item.priority_level && PRIORITY_BADGES[item.priority_level] && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold border whitespace-nowrap ${
+                                    PRIORITY_BADGES[item.priority_level].cls
+                                  }`}
+                                >
+                                  {PRIORITY_BADGES[item.priority_level].label}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
 
@@ -1152,6 +1185,17 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                       <div className="flex items-center gap-2 flex-wrap">
                         {selectedCase.visit_scans.map((scan) => {
                           const isCurrent = (activeScan?.scan_id ?? selectedCase.scan_id) === scan.scan_id;
+                          const scanQStatus = (scan.quality_status || 'PASS').toUpperCase();
+                          const scanIsRetake = scanQStatus !== 'PASS' || scan.predicted_grade === null;
+                          const scanPredSet =
+                            Array.isArray(scan.prediction_set) && scan.prediction_set.length > 0
+                              ? scan.prediction_set
+                              : scanIsRetake
+                              ? []
+                              : [scan.ai_icdr_grade];
+                          const scanReviewNeeded = Boolean(
+                            scan.needs_doctor_review ?? scan.is_uncertain ?? scanPredSet.length > 1
+                          );
                           return (
                             <button
                               key={scan.scan_id}
@@ -1164,9 +1208,23 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                               }`}
                             >
                               <span>{scan.eye_side === 'OD' ? 'Right Eye (OD)' : 'Left Eye (OS)'}</span>
-                              <span className="font-mono text-[11px] text-sky-300">
-                                G{scan.doctor_override_grade ?? scan.ai_icdr_grade}
-                              </span>
+                              {scanIsRetake ? (
+                                <span className="font-mono text-[10px] text-amber-300">{scanQStatus}</span>
+                              ) : (
+                                <>
+                                  <span className="font-mono text-[11px] text-sky-300">
+                                    G{scan.doctor_override_grade ?? scan.ai_icdr_grade}
+                                  </span>
+                                  {scanPredSet.length > 0 && (
+                                    <span className="font-mono text-[10px] text-slate-300">
+                                      [{scanPredSet.join(',')}]
+                                    </span>
+                                  )}
+                                  {scanReviewNeeded && !scan.verified_at && (
+                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" title="Review Needed" />
+                                  )}
+                                </>
+                              )}
                               {scan.verified_at && (
                                 <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
                               )}
@@ -1260,10 +1318,10 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                               zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
                             }`}
                           >
-                            {viewLayer === 'normal' && rawUrl ? (
+                            {viewLayer === 'heatmap' && heatmapUrl ? (
                               <img
-                                src={resolveAssetUrl(rawUrl)}
-                                alt="Retinal Fundus"
+                                src={resolveAssetUrl(heatmapUrl)}
+                                alt="Grad-CAM Saliency"
                                 draggable={false}
                                 style={{
                                   transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
@@ -1271,10 +1329,10 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                                 }}
                                 className="w-full h-full object-contain pointer-events-none"
                               />
-                            ) : heatmapUrl ? (
+                            ) : rawUrl ? (
                               <img
-                                src={resolveAssetUrl(heatmapUrl)}
-                                alt="Grad-CAM Saliency"
+                                src={resolveAssetUrl(rawUrl)}
+                                alt="Retinal Fundus"
                                 draggable={false}
                                 style={{
                                   transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
@@ -1297,55 +1355,146 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                     </div>
 
                     {/* Compact AI Diagnostic Summary */}
-                    <div className="space-y-2.5 flex flex-col justify-between min-w-0">
-                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 block">
-                        AI Diagnostic Summary ({activeScan ? activeScan.eye_side : selectedCase.eye_side})
-                      </span>
+                    {(() => {
+                      const inspectQualityStatus = String(
+                        activeScan?.quality_status || selectedCase.quality_status || 'PASS'
+                      ).toUpperCase();
+                      const inspectQualityScore =
+                        typeof activeScan?.quality_score === 'number'
+                          ? activeScan.quality_score
+                          : typeof selectedCase.quality_score === 'number'
+                          ? selectedCase.quality_score
+                          : null;
+                      const inspectIsRetake =
+                        inspectQualityStatus !== 'PASS' ||
+                        (activeScan ? activeScan.predicted_grade === null : selectedCase.predicted_grade === null);
+                      const inspectGrade =
+                        activeScan?.predicted_grade ??
+                        activeScan?.ai_icdr_grade ??
+                        selectedCase.predicted_grade ??
+                        selectedCase.icdr_grade;
+                      const inspectPredSet: number[] =
+                        Array.isArray(activeScan?.prediction_set) && activeScan.prediction_set.length > 0
+                          ? activeScan.prediction_set
+                          : Array.isArray(selectedCase.prediction_set) && selectedCase.prediction_set.length > 0
+                          ? selectedCase.prediction_set
+                          : inspectIsRetake
+                          ? []
+                          : [inspectGrade];
+                      const inspectUncertainty =
+                        activeScan?.uncertainty_score ??
+                        selectedCase.uncertainty_score ??
+                        selectedCase.entropy ??
+                        0;
+                      const inspectNeedsReview = Boolean(
+                        activeScan?.needs_doctor_review ??
+                          selectedCase.needs_doctor_review ??
+                          selectedCase.is_uncertain ??
+                          inspectPredSet.length > 1
+                      );
+                      const inspectClinicalSummary =
+                        activeScan?.clinical_summary ?? selectedCase.clinical_summary ?? null;
 
-                      <div className="grid grid-cols-2 gap-2">
-                        <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
-                          <span className="text-slate-400 text-[11px] block">Model Grade</span>
-                          <span className="font-semibold text-white text-xs sm:text-sm block leading-snug">
-                            Stage {activeScan?.ai_icdr_grade ?? selectedCase.icdr_grade} — {selectedCase.stage_label}
-                          </span>
-                        </div>
-                        <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
-                          <span className="text-slate-400 text-[11px] block">Confidence</span>
-                          <span className="font-bold text-teal-300 text-sm sm:text-base font-mono tabular-nums block">
-                            {(selectedCase.model_confidence * 100).toFixed(1)}%
-                          </span>
-                        </div>
-                        <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
-                          <span className="text-slate-400 text-[11px] block">Referral Urgency</span>
-                          <span className="font-semibold text-amber-300 text-xs sm:text-sm block leading-snug">
-                            {formatUrgencyLabel(selectedCase.referral_urgency)}
-                          </span>
-                        </div>
-                        <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
-                          <span className="text-slate-400 text-[11px] block">Uncertainty Score</span>
-                          <span className="font-semibold text-sky-300 text-xs sm:text-sm font-mono tabular-nums block">
-                            {(activeScan?.uncertainty_score ?? selectedCase.entropy).toFixed(3)}{' '}
-                            ({(activeScan?.uncertainty_score ?? selectedCase.entropy) > 0.5 ? 'Elevated' : 'Low'})
-                          </span>
-                        </div>
-                      </div>
+                      return (
+                        <div className="space-y-2.5 flex flex-col justify-between min-w-0">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 block">
+                              AI Diagnostic Summary ({activeScan ? activeScan.eye_side : selectedCase.eye_side})
+                            </span>
+                            {!inspectIsRetake && (
+                              inspectNeedsReview ? (
+                                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/50">
+                                  Review Needed
+                                </span>
+                              ) : (
+                                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                                  High Confidence
+                                </span>
+                              )
+                            )}
+                          </div>
 
-                      <div className="grid grid-cols-2 gap-2 text-xs">
-                        <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/75 border border-white/10">
-                          <span className="text-slate-400">Hard Exudates</span>
-                          <span className="font-mono text-white font-semibold">{selectedCase.hard_exudates}</span>
-                        </div>
-                        <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/75 border border-white/10">
-                          <span className="text-slate-400">Soft Exudates</span>
-                          <span className="font-mono text-white font-semibold">{selectedCase.soft_exudates}</span>
-                        </div>
-                      </div>
+                          {inspectIsRetake ? (
+                            <div className="p-4 rounded-xl bg-amber-950/35 border border-amber-500/45 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-amber-300">
+                                  Retake Required — {inspectQualityStatus}
+                                </span>
+                                {inspectQualityScore !== null && (
+                                  <span className="font-mono text-[11px] text-slate-200">
+                                    Quality: {inspectQualityScore.toFixed(2)}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-slate-300 leading-relaxed">
+                                AI DR grading was skipped because image quality did not pass the automated fundus gate.
+                              </p>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="grid grid-cols-2 gap-2">
+                                <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
+                                  <span className="text-slate-400 text-[11px] block">Model Grade</span>
+                                  <span className="font-semibold text-white text-xs sm:text-sm block leading-snug">
+                                    Stage {inspectGrade} — {selectedCase.stage_label}
+                                  </span>
+                                </div>
+                                <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
+                                  <span className="text-slate-400 text-[11px] block">Conformal Set</span>
+                                  <span className="font-bold text-teal-300 text-xs sm:text-sm font-mono block">
+                                    [{inspectPredSet.join(', ')}]
+                                  </span>
+                                </div>
+                                <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
+                                  <span className="text-slate-400 text-[11px] block">Referral Urgency</span>
+                                  <span className="font-semibold text-amber-300 text-xs sm:text-sm block leading-snug">
+                                    {formatUrgencyLabel(selectedCase.referral_urgency)}
+                                  </span>
+                                </div>
+                                <div className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-0.5">
+                                  <span className="text-slate-400 text-[11px] block">Uncertainty / Conf</span>
+                                  <span className="font-semibold text-sky-300 text-xs sm:text-sm font-mono tabular-nums block">
+                                    {inspectUncertainty.toFixed(3)} ({(selectedCase.model_confidence * 100).toFixed(0)}%)
+                                  </span>
+                                </div>
+                              </div>
 
-                      <div className="px-3 py-2 rounded-xl bg-slate-950/80 border border-white/10 text-xs text-slate-400 flex items-center justify-between gap-2">
-                        <span>{activeScan?.scan_id ? `Visit #${selectedCase.visit_id || '-'} • Scan #${activeScan.scan_id}` : 'Screening ID'}</span>
-                        <span className="font-mono text-slate-200 truncate">{selectedCase.record_id.slice(0, 14)}</span>
-                      </div>
-                    </div>
+                              {inspectClinicalSummary && (
+                                <div className="p-3 rounded-xl bg-slate-950/85 border border-sky-500/25 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                                      Clinical Impression
+                                    </span>
+                                    <span className="text-[10px] font-mono text-slate-400">
+                                      {inspectClinicalSummary.source === 'local_llm' ? 'Local AI' : 'Clinical Protocol'}
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-slate-200 leading-relaxed">
+                                    {inspectClinicalSummary.clinical_impression}
+                                  </p>
+                                </div>
+                              )}
+                            </>
+                          )}
+
+                          <div className="grid grid-cols-2 gap-2 text-xs">
+                            <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/75 border border-white/10">
+                              <span className="text-slate-400">Hard Exudates</span>
+                              <span className="font-mono text-white font-semibold">{selectedCase.hard_exudates}</span>
+                            </div>
+                            <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/75 border border-white/10">
+                              <span className="text-slate-400">Soft Exudates</span>
+                              <span className="font-mono text-white font-semibold">{selectedCase.soft_exudates}</span>
+                            </div>
+                          </div>
+
+                          <div className="px-3 py-2 rounded-xl bg-slate-950/80 border border-white/10 text-xs text-slate-400 flex items-center justify-between gap-2">
+                            <span>{activeScan?.scan_id ? `Visit #${selectedCase.visit_id || '-'} • Scan #${activeScan.scan_id}` : 'Screening ID'}</span>
+                            <span className="font-mono text-slate-200 truncate">{selectedCase.record_id.slice(0, 14)}</span>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Signed Summary Banner vs Evaluation & Sign-Off Form (Never stacked redundantly) */}
