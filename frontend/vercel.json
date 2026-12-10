@@ -7,6 +7,10 @@
       "destination": "https://ai-manthan-ps14.onrender.com/api/:path*"
     },
     {
+      "source": "/uploads/:path*",
+      "destination": "https://ai-manthan-ps14.onrender.com/uploads/:path*"
+    },
+    {
       "source": "/prototype.html",
       "destination": "/prototype.html"
     },

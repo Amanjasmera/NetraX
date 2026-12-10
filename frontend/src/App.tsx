@@ -7,8 +7,8 @@ import { FollowUpList } from './components/FollowUpList';
 import { ReportModal } from './components/ReportModal';
 import { AuthModal } from './components/AuthModal';
 import { ScreeningDetail, UserProfile } from './types';
-import { getStoredUser, clearAuthSession, isDoctorUser } from './services/api';
-import { AlertTriangle, LogIn, Lock } from 'lucide-react';
+import { getStoredUser, clearAuthSession, isDoctorUser, subscribeServerStatus } from './services/api';
+import { AlertTriangle, LogIn, Lock, Loader2 } from 'lucide-react';
 
 const initialPatientState: ActivePatientState = {
   patientId: undefined,
@@ -60,6 +60,9 @@ export default function App() {
   const [authNoticeMessage, setAuthNoticeMessage] = useState<string | null>(null);
   const [pendingTab, setPendingTab] = useState<NavigationTab | null>(null);
   const [doctorPendingCount, setDoctorPendingCount] = useState<number | null>(null);
+  const [serverStatusMessage, setServerStatusMessage] = useState<string | null>(null);
+
+  useEffect(() => subscribeServerStatus(setServerStatusMessage), []);
 
   const [activeTab, setActiveTab] = useState<NavigationTab>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -204,9 +207,11 @@ export default function App() {
     window.history.replaceState({}, '', url.toString());
   };
 
+  const isDoctorCabinView = activeTab === 'review' || activeTab === 'doctor-portal';
+
   return (
     <div className="min-h-screen w-full overflow-x-clip bg-[#04070d] text-[#eaf3ff] flex flex-col font-sans selection:bg-[#35b6ff] selection:text-[#04070d]">
-      {/* Identical Fixed Top Navigation Bar Across Every Page */}
+      {/* Identical Sticky Top Navigation Bar Across Every Page */}
       <Header
         activeTab={activeTab}
         onTabChange={handleTabChange}
@@ -231,7 +236,13 @@ export default function App() {
           />
         </div>
       ) : (
-        <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 pt-20 sm:pt-24 pb-24 lg:pb-10">
+        <main
+          className={`flex-1 w-full mx-auto pb-24 lg:pb-10 ${
+            isDoctorCabinView
+              ? 'max-w-full px-0 pt-4 sm:pt-5'
+              : 'max-w-[1440px] px-4 sm:px-6 pt-5 sm:pt-6'
+          }`}
+        >
           {/* Global Error Notification */}
           {error && (
             <div className="mb-6 p-4 rounded-2xl bg-rose-950/70 border border-rose-500/50 text-rose-200 text-xs flex items-center justify-between shadow-xl">
@@ -338,6 +349,18 @@ export default function App() {
         onAuthSuccess={handleAuthSuccess}
         noticeMessage={authNoticeMessage || undefined}
       />
+
+      {/* Calm Cold-Start Wake Indicator */}
+      {serverStatusMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 lg:bottom-5 right-5 z-50 px-4 py-2.5 rounded-full bg-[#0b1324]/95 border border-sky-400/40 text-sky-200 text-xs font-medium shadow-2xl backdrop-blur-md flex items-center space-x-2"
+        >
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
+          <span>{serverStatusMessage}</span>
+        </div>
+      )}
     </div>
   );
 }

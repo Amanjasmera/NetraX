@@ -83,9 +83,9 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <>
-      {/* Unified Fixed Top Navigation Bar (Identical Across Every View) */}
-      <header className="fixed top-0 left-0 right-0 z-50 h-16 border-b border-white/[0.08] bg-[#04070d]/92 backdrop-blur-md">
-        <div className="w-full max-w-[1440px] h-full mx-auto px-3 sm:px-5 xl:px-6 flex items-center justify-between gap-2 xl:gap-4">
+      {/* Unified Sticky Top Navigation Bar (Identical Across Every View) */}
+      <header className="sticky top-0 z-50 w-full h-16 shrink-0 border-b border-white/[0.08] bg-[#04070d]/95 backdrop-blur-md">
+        <div className="w-full max-w-[1720px] h-full mx-auto px-3 sm:px-5 xl:px-6 flex items-center justify-between gap-2 xl:gap-4">
           {/* Left: NETRA X Brand */}
           <button
             type="button"

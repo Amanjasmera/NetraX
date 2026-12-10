@@ -22,29 +22,118 @@ import {
 
 const useSameOrigin = (import.meta.env.VITE_SAME_ORIGIN || '').trim().toLowerCase() === 'true';
 const rawEnvUrl = (import.meta.env.VITE_API_URL || '').trim();
-const cleanEnvUrl = rawEnvUrl && rawEnvUrl !== 'undefined' && rawEnvUrl !== 'null' ? rawEnvUrl : '';
-export const BACKEND_URL = useSameOrigin
-  ? ''
-  : (cleanEnvUrl || 'https://ai-manthan-ps14.onrender.com').replace(/\/$/, '');
-export const API_ROOT = BACKEND_URL ? `${BACKEND_URL}/api` : '/api';
-export const API_BASE = BACKEND_URL ? `${BACKEND_URL}/api/v1` : '/api/v1';
+const cleanEnvUrl =
+  rawEnvUrl && rawEnvUrl !== 'undefined' && rawEnvUrl !== 'null'
+    ? rawEnvUrl.replace(/\/$/, '')
+    : '';
+export const API_BASE_URL = useSameOrigin ? '' : cleanEnvUrl;
+export const BACKEND_URL = API_BASE_URL;
+export const API_ROOT = API_BASE_URL ? `${API_BASE_URL}/api` : '/api';
+export const API_BASE = API_BASE_URL ? `${API_BASE_URL}/api/v1` : '/api/v1';
+
+const COLD_START_TIMEOUT_MS = 65_000;
+const MAX_COLD_START_RETRIES = 3;
+const WAKING_NOTICE_DELAY_MS = 2500;
+const RETRYABLE_GATEWAY_STATUSES = new Set([502, 503, 504]);
+export const WAKING_SERVER_MESSAGE = 'Waking up clinic server...';
+
+type ServerStatusListener = (message: string | null) => void;
+const serverStatusListeners = new Set<ServerStatusListener>();
+const wakingRequestIds = new Set<number>();
+let nextRequestSeq = 1;
+
+function emitServerStatus() {
+  const message = wakingRequestIds.size > 0 ? WAKING_SERVER_MESSAGE : null;
+  serverStatusListeners.forEach((listener) => listener(message));
+}
+
+export function subscribeServerStatus(listener: ServerStatusListener): () => void {
+  serverStatusListeners.add(listener);
+  listener(wakingRequestIds.size > 0 ? WAKING_SERVER_MESSAGE : null);
+  return () => {
+    serverStatusListeners.delete(listener);
+  };
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+async function readApiErrorDetail(res: Response, fallback: string): Promise<string> {
+  if (RETRYABLE_GATEWAY_STATUSES.has(res.status)) {
+    return `${WAKING_SERVER_MESSAGE} Please wait a moment and try again.`;
+  }
+  const err = await res.json().catch(() => ({}));
+  return err.detail || fallback;
+}
 
 async function safeFetch(input: string, init?: RequestInit): Promise<Response> {
+  const reqId = nextRequestSeq++;
+  const parentSignal = init?.signal;
+  const wakingTimer = window.setTimeout(() => {
+    wakingRequestIds.add(reqId);
+    emitServerStatus();
+  }, WAKING_NOTICE_DELAY_MS);
+
   try {
-    return await fetch(input, init);
-  } catch (err: any) {
-    if (err?.name === 'TypeError' || /failed to fetch|network/i.test(String(err?.message || ''))) {
-      throw new Error(
-        `Unable to reach the NETRA X server at ${BACKEND_URL || window.location.origin}. Please check that the backend is running.`
-      );
+    for (let attempt = 0; attempt <= MAX_COLD_START_RETRIES; attempt += 1) {
+      if (parentSignal?.aborted) {
+        throw new DOMException('Request aborted', 'AbortError');
+      }
+
+      const controller = new AbortController();
+      const onParentAbort = () => controller.abort();
+      parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+      const timeoutId = window.setTimeout(() => controller.abort(), COLD_START_TIMEOUT_MS);
+
+      try {
+        const res = await fetch(input, { ...init, signal: controller.signal });
+        if (!RETRYABLE_GATEWAY_STATUSES.has(res.status) || attempt === MAX_COLD_START_RETRIES) {
+          return res;
+        }
+        wakingRequestIds.add(reqId);
+        emitServerStatus();
+      } catch (err: any) {
+        if (parentSignal?.aborted) {
+          throw err;
+        }
+        const isTransient =
+          err?.name === 'AbortError' ||
+          err?.name === 'TypeError' ||
+          /failed to fetch|network|timed out|load failed/i.test(String(err?.message || ''));
+
+        if (!isTransient || attempt === MAX_COLD_START_RETRIES) {
+          if (err?.name === 'AbortError') {
+            throw new Error(`${WAKING_SERVER_MESSAGE} Request timed out after 65s — please try again.`);
+          }
+          if (isTransient) {
+            throw new Error(
+              `Unable to reach the NETRA X server at ${API_BASE_URL || window.location.origin}. Please wait a moment and try again.`
+            );
+          }
+          throw err;
+        }
+        wakingRequestIds.add(reqId);
+        emitServerStatus();
+      } finally {
+        window.clearTimeout(timeoutId);
+        parentSignal?.removeEventListener('abort', onParentAbort);
+      }
+
+      await sleepMs(1500 * (attempt + 1));
     }
-    throw err;
+
+    throw new Error(`${WAKING_SERVER_MESSAGE} Please try again in a moment.`);
+  } finally {
+    window.clearTimeout(wakingTimer);
+    wakingRequestIds.delete(reqId);
+    emitServerStatus();
   }
 }
 
 /**
- * Resolves backend-served relative paths (e.g. /api/v1/files/... or /api/v1/screenings/.../report.pdf)
- * against BACKEND_URL when configured, while keeping frontend /samples/ assets relative.
+ * Resolves backend-served relative paths (e.g. /api/v1/files/... or /uploads/...)
+ * against API_BASE_URL when explicitly overridden, while defaulting to same-origin relative URLs.
  */
 export function resolveAssetUrl(path?: string | null): string | undefined {
   if (!path) return undefined;
@@ -57,8 +146,8 @@ export function resolveAssetUrl(path?: string | null): string | undefined {
   ) {
     return path;
   }
-  if (BACKEND_URL && path.startsWith('/')) {
-    return `${BACKEND_URL}${path}`;
+  if (API_BASE_URL && path.startsWith('/')) {
+    return `${API_BASE_URL}${path}`;
   }
   return path;
 }
@@ -150,8 +239,7 @@ export async function uploadAndAnalyzeScreening(formData: FormData): Promise<Scr
     body: formData,
   });
   if (!res.ok) {
-    const errorData = await res.json().catch(() => ({}));
-    throw new Error(errorData.detail || `Server error: ${res.status}`);
+    throw new Error(await readApiErrorDetail(res, `Server error: ${res.status}`));
   }
   return res.json();
 }
@@ -164,7 +252,7 @@ export async function precheckIqa(file: File): Promise<IqaResult> {
     body: formData,
   });
   if (!res.ok) {
-    throw new Error('IQA check failed');
+    throw new Error(await readApiErrorDetail(res, 'IQA check failed'));
   }
   return res.json();
 }
@@ -173,7 +261,7 @@ export async function getScreeningDetail(id: string): Promise<ScreeningDetail> {
   const headers = getAuthHeaders();
   const res = await safeFetch(`${API_BASE}/screenings/${id}`, { headers });
   if (!res.ok) {
-    throw new Error(`Screening not found: ${id}`);
+    throw new Error(await readApiErrorDetail(res, `Screening not found: ${id}`));
   }
   return res.json();
 }
@@ -189,7 +277,7 @@ export async function listScreenings(page = 1, limit = 20, urgency?: string): Pr
   const headers = getAuthHeaders();
   const res = await safeFetch(`${API_BASE}/screenings?${params.toString()}`, { headers });
   if (!res.ok) {
-    throw new Error('Failed to fetch screenings');
+    throw new Error(await readApiErrorDetail(res, 'Failed to fetch screenings'));
   }
   return res.json();
 }
@@ -198,7 +286,7 @@ export async function signOffScreening(
   recordId: string,
   clinicianNotes: string
 ): Promise<{ status: string; record_id: string; approval_status: string; clinician_notes: string; updated_at: string; screening: ScreeningDetail }> {
-  const res = await fetch(`${API_BASE}/screenings/${recordId}/sign-off`, {
+  const res = await safeFetch(`${API_BASE}/screenings/${recordId}/sign-off`, {
     method: 'PATCH',
     headers: {
       'Content-Type': 'application/json',
@@ -207,20 +295,18 @@ export async function signOffScreening(
     body: JSON.stringify({ clinician_notes: clinicianNotes }),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Clinician sign-off failed.');
+    throw new Error(await readApiErrorDetail(res, 'Clinician sign-off failed.'));
   }
   return res.json();
 }
 
 export async function deleteScreening(recordId: string): Promise<{ status: string; record_id: string; message: string }> {
-  const res = await fetch(`${API_BASE}/screenings/${recordId}`, {
+  const res = await safeFetch(`${API_BASE}/screenings/${recordId}`, {
     method: 'DELETE',
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to delete screening record.');
+    throw new Error(await readApiErrorDetail(res, 'Failed to delete screening record.'));
   }
   return res.json();
 }
@@ -247,7 +333,7 @@ export async function listPostgresScreenings(
   }
   const res = await safeFetch(`${API_BASE}/screenings?${params.toString()}`, { headers: getAuthHeaders() });
   if (!res.ok) {
-    throw new Error('Failed to fetch screenings from database');
+    throw new Error(await readApiErrorDetail(res, 'Failed to fetch screenings from database'));
   }
   return res.json();
 }
@@ -263,7 +349,7 @@ export async function submitDoctorReview(
     dataset_tag?: string;
   }
 ): Promise<DoctorReview> {
-  const res = await fetch(`${API_BASE}/screenings/${screeningId}/doctor-review`, {
+  const res = await safeFetch(`${API_BASE}/screenings/${screeningId}/doctor-review`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -272,34 +358,33 @@ export async function submitDoctorReview(
     body: JSON.stringify(review),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to submit review');
+    throw new Error(await readApiErrorDetail(res, 'Failed to submit review'));
   }
   return res.json();
 }
 
 export async function getActiveLearningStats(tag?: string): Promise<any> {
   const url = tag ? `${API_BASE}/screenings/active-learning/stats?tag=${encodeURIComponent(tag)}` : `${API_BASE}/screenings/active-learning/stats`;
-  const res = await fetch(url, { headers: getAuthHeaders() });
+  const res = await safeFetch(url, { headers: getAuthHeaders() });
   if (!res.ok) {
-    throw new Error('Failed to fetch active learning stats');
+    throw new Error(await readApiErrorDetail(res, 'Failed to fetch active learning stats'));
   }
   return res.json();
 }
 
 export async function exportActiveLearningManifest(tag?: string): Promise<any> {
   const url = tag ? `${API_BASE}/screenings/active-learning/export?tag=${encodeURIComponent(tag)}` : `${API_BASE}/screenings/active-learning/export`;
-  const res = await fetch(url, { headers: getAuthHeaders() });
+  const res = await safeFetch(url, { headers: getAuthHeaders() });
   if (!res.ok) {
-    throw new Error('Failed to export active learning manifest');
+    throw new Error(await readApiErrorDetail(res, 'Failed to export active learning manifest'));
   }
   return res.json();
 }
 
 export async function getSystemHealth(): Promise<SystemHealth> {
-  const res = await fetch(`${API_BASE}/health`);
+  const res = await safeFetch(`${API_BASE}/health`);
   if (!res.ok) {
-    throw new Error('Health check failed');
+    throw new Error(await readApiErrorDetail(res, 'Health check failed'));
   }
   return res.json();
 }
@@ -459,8 +544,7 @@ export async function loginUser(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Doctor login failed. Please check your credentials.');
+    throw new Error(await readApiErrorDetail(res, 'Doctor login failed. Please check your credentials.'));
   }
 
   const data = await res.json();
@@ -496,8 +580,7 @@ export async function updateUserProfile(data: UserProfileUpdateRequest, token: s
     body: JSON.stringify(data),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to update profile.');
+    throw new Error(await readApiErrorDetail(res, 'Failed to update profile.'));
   }
   const resData = await res.json();
   const user = resData.user;
@@ -510,7 +593,7 @@ export async function getCurrentUserProfile(): Promise<UserProfile | null> {
   const token = getAuthToken();
   if (!token) return null;
   try {
-    const res = await fetch(`${API_BASE}/auth/me`, {
+    const res = await safeFetch(`${API_BASE}/auth/me`, {
       headers: { Authorization: `Bearer ${token}` }
     });
     if (!res.ok) {
@@ -534,7 +617,7 @@ export async function requestDoctorReview(
   recordId: string,
   payload: ReviewRequestPayload
 ): Promise<any> {
-  const res = await fetch(`${API_BASE}/screenings/${recordId}/request-review`, {
+  const res = await safeFetch(`${API_BASE}/screenings/${recordId}/request-review`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -543,8 +626,7 @@ export async function requestDoctorReview(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to submit review request to ophthalmologist.');
+    throw new Error(await readApiErrorDetail(res, 'Failed to submit review request to ophthalmologist.'));
   }
   return res.json();
 }
@@ -562,8 +644,7 @@ export async function getDoctorStats(): Promise<DoctorStats> {
     if (res.status === 401) {
       throw new Error('Please log in with a doctor account.');
     }
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to fetch doctor portal metrics.');
+    throw new Error(await readApiErrorDetail(res, 'Failed to fetch doctor portal metrics.'));
   }
   return res.json();
 }
@@ -592,8 +673,7 @@ export async function getDoctorQueue(
     if (res.status === 401) {
       throw new Error('Please log in with a doctor account.');
     }
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to load doctor review queue.');
+    throw new Error(await readApiErrorDetail(res, 'Failed to load doctor review queue.'));
   }
   return res.json();
 }
@@ -602,7 +682,7 @@ export async function submitDoctorPortalReview(
   recordId: string,
   payload: DoctorReviewActionPayload
 ): Promise<any> {
-  const res = await fetch(`${API_BASE}/doctor/screenings/${recordId}/review`, {
+  const res = await safeFetch(`${API_BASE}/doctor/screenings/${recordId}/review`, {
     method: 'PATCH',
     headers: {
       'Content-Type': 'application/json',
@@ -614,8 +694,7 @@ export async function submitDoctorPortalReview(
     if (res.status === 403) {
       throw new Error('Access restricted: Only verified doctors can submit clinical evaluations.');
     }
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to submit clinical evaluation.');
+    throw new Error(await readApiErrorDetail(res, 'Failed to submit clinical evaluation.'));
   }
   return res.json();
 }
@@ -625,15 +704,14 @@ export async function submitDoctorPortalReview(
 // =====================================================================
 
 export async function getDoctorDevices(): Promise<ClinicDevice[]> {
-  const res = await fetch(`${API_BASE}/doctor/devices`, {
+  const res = await safeFetch(`${API_BASE}/doctor/devices`, {
     headers: {
       ...getAuthHeaders()
     }
   });
   if (!res.ok) {
     if (res.status === 403) throw new Error('Doctor credentials required.');
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to fetch registered devices.');
+    throw new Error(await readApiErrorDetail(res, 'Failed to fetch registered devices.'));
   }
   return res.json();
 }
@@ -643,7 +721,7 @@ export async function registerDoctorDevice(payload: {
   device_model: string;
   connection_type: string;
 }): Promise<ClinicDevice> {
-  const res = await fetch(`${API_BASE}/doctor/devices`, {
+  const res = await safeFetch(`${API_BASE}/doctor/devices`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -652,28 +730,26 @@ export async function registerDoctorDevice(payload: {
     body: JSON.stringify(payload)
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to register machine.');
+    throw new Error(await readApiErrorDetail(res, 'Failed to register machine.'));
   }
   return res.json();
 }
 
 export async function deleteDoctorDevice(deviceId: number): Promise<{ status: string; message: string }> {
-  const res = await fetch(`${API_BASE}/doctor/devices/${deviceId}`, {
+  const res = await safeFetch(`${API_BASE}/doctor/devices/${deviceId}`, {
     method: 'DELETE',
     headers: {
       ...getAuthHeaders()
     }
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to delete device.');
+    throw new Error(await readApiErrorDetail(res, 'Failed to delete device.'));
   }
   return res.json();
 }
 
 export async function captureDeviceEyeImage(formData: FormData): Promise<ScreeningDetail> {
-  const res = await fetch(`${API_BASE}/doctor/device-capture`, {
+  const res = await safeFetch(`${API_BASE}/doctor/device-capture`, {
     method: 'POST',
     headers: {
       ...getAuthHeaders()
@@ -681,8 +757,7 @@ export async function captureDeviceEyeImage(formData: FormData): Promise<Screeni
     body: formData
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Device retinal capture analysis failed.');
+    throw new Error(await readApiErrorDetail(res, 'Device retinal capture analysis failed.'));
   }
   return res.json();
 }
