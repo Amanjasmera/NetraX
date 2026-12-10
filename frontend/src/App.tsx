@@ -239,7 +239,7 @@ export default function App() {
         <main
           className={`flex-1 w-full mx-auto pb-24 lg:pb-10 ${
             isDoctorCabinView
-              ? 'max-w-full px-0 pt-4 sm:pt-5'
+              ? 'max-w-full px-0 pt-0'
               : 'max-w-[1440px] px-4 sm:px-6 pt-5 sm:pt-6'
           }`}
         >

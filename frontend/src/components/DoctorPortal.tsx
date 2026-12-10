@@ -20,12 +20,17 @@ import {
   AlertCircle,
   Calendar,
   ShieldCheck,
+  ArrowLeft,
+  ArrowRight,
+  ChevronRight,
+  Microscope,
 } from 'lucide-react';
 import {
   DoctorStats,
   DoctorQueueItem,
   DoctorQueueScanItem,
   DoctorReviewActionPayload,
+  LesionSummary,
   PatientHistoryResponse,
   UserProfile,
 } from '../types';
@@ -33,6 +38,7 @@ import {
   getDoctorStats,
   getDoctorQueue,
   getPatientHistory,
+  getScreeningDetail,
   submitDoctorPortalReview,
   verifyRetinalScan,
   getUserRole,
@@ -93,20 +99,33 @@ function formatDoctorHeaderName(fullName?: string | null): string {
   return /^dr\.?\s/i.test(clean) ? clean : `Dr. ${clean}`;
 }
 
+function getVisitKey(c: DoctorQueueItem): string {
+  return c.visit_id != null ? `visit:${c.visit_id}` : `record:${c.record_id}`;
+}
+
 function getEyeBadgeData(
   visit: DoctorQueueItem,
   eye: 'OD' | 'OS'
-): { present: boolean; isRetake: boolean; grade: number; verified: boolean } {
+): { present: boolean; isRetake: boolean; grade: number; predSet: number[]; verified: boolean } {
   const visitScans = visit.visit_scans || [];
   const match = visitScans.find((s) => String(s.eye_side).toUpperCase().includes(eye));
   if (match) {
-    const qStatus = String(match.quality_status || (match.image_quality_ok === false ? 'RETAKE_BLUR' : 'PASS')).toUpperCase();
+    const qStatus = String(
+      match.quality_status || (match.image_quality_ok === false ? 'RETAKE_BLUR' : 'PASS')
+    ).toUpperCase();
     const isRetake = qStatus !== 'PASS';
     const grade = match.doctor_override_grade ?? match.predicted_grade ?? match.ai_icdr_grade ?? 0;
+    const predSet =
+      Array.isArray(match.prediction_set) && match.prediction_set.length > 0
+        ? match.prediction_set
+        : isRetake
+        ? []
+        : [match.predicted_grade ?? match.ai_icdr_grade ?? 0];
     return {
       present: true,
       isRetake,
       grade,
+      predSet,
       verified: Boolean(match.verified_at),
     };
   }
@@ -117,18 +136,24 @@ function getEyeBadgeData(
     (eye === 'OS' && (normalizedRowEye.includes('OS') || normalizedRowEye.includes('LEFT')));
 
   if (!matchesFallback) {
-    return { present: false, isRetake: false, grade: 0, verified: false };
+    return { present: false, isRetake: false, grade: 0, predSet: [], verified: false };
   }
 
   const qStatus = String(visit.quality_status || 'PASS').toUpperCase();
   const isRetake = qStatus !== 'PASS';
   const grade = visit.doctor_final_grade ?? visit.predicted_grade ?? visit.icdr_grade ?? 0;
+  const predSet =
+    Array.isArray(visit.prediction_set) && visit.prediction_set.length > 0
+      ? visit.prediction_set
+      : isRetake
+      ? []
+      : [visit.predicted_grade ?? visit.icdr_grade ?? 0];
   const verified =
     visit.visit_status === 'verified' ||
     visit.review_status === 'REVIEWED' ||
     visit.review_status === 'URGENT_FOLLOWUP';
 
-  return { present: true, isRetake, grade, verified };
+  return { present: true, isRetake, grade, predSet, verified };
 }
 
 function isVisitVerified(item: DoctorQueueItem): boolean {
@@ -183,7 +208,7 @@ function getVisitPriorityTier(item: DoctorQueueItem): 1 | 2 | 3 {
 function groupQueueByVisit(rawItems: DoctorQueueItem[]): GroupedVisitCase[] {
   const map = new Map<string, DoctorQueueItem[]>();
   for (const item of rawItems) {
-    const key = item.visit_id != null ? `visit:${item.visit_id}` : `record:${item.record_id}`;
+    const key = getVisitKey(item);
     const list = map.get(key);
     if (list) {
       list.push(item);
@@ -201,8 +226,16 @@ function groupQueueByVisit(rawItems: DoctorQueueItem[]): GroupedVisitCase[] {
       const ga = a.predicted_grade ?? a.icdr_grade ?? 0;
       const gb = b.predicted_grade ?? b.icdr_grade ?? 0;
       if (gb !== ga) return gb - ga;
-      const aIsOd = String(a.eye_side || '').toUpperCase().includes('OD') || String(a.eye_side || '').toUpperCase().includes('RIGHT') ? 0 : 1;
-      const bIsOd = String(b.eye_side || '').toUpperCase().includes('OD') || String(b.eye_side || '').toUpperCase().includes('RIGHT') ? 0 : 1;
+      const aIsOd =
+        String(a.eye_side || '').toUpperCase().includes('OD') ||
+        String(a.eye_side || '').toUpperCase().includes('RIGHT')
+          ? 0
+          : 1;
+      const bIsOd =
+        String(b.eye_side || '').toUpperCase().includes('OD') ||
+        String(b.eye_side || '').toUpperCase().includes('RIGHT')
+          ? 0
+          : 1;
       return aIsOd - bIsOd;
     });
 
@@ -242,22 +275,28 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const currentUser: UserProfile | null = getStoredUser();
   const isDoctor = ['doctor', 'clinician', 'admin'].includes(currentRole);
 
-  // KPI & Visit-Grouped Queue state
+  // KPI & Queue Data State
   const [stats, setStats] = useState<DoctorStats>({
     pending_reviews: 0,
     high_risk_cases: 0,
     completed_reviews: 0,
     total_screenings: 0,
   });
+  const [allVisits, setAllVisits] = useState<GroupedVisitCase[]>([]);
   const [queue, setQueue] = useState<GroupedVisitCase[]>([]);
-  const [selectedCase, setSelectedCase] = useState<GroupedVisitCase | null>(null);
+
+  // Master-Detail Routing State (null = View 1 Queue List; string = View 2 Patient Detail)
+  const [selectedVisitKey, setSelectedVisitKey] = useState<string | null>(null);
   const [activeScan, setActiveScan] = useState<DoctorQueueScanItem | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [statsLoading, setStatsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Preserve active eye across queue reloads after saving OD/OS verification
+  // Preserve chosen eye across queue reload after verification
   const preferredEyeRef = useRef<{ visitKey: string; scanId?: number; eyeSide?: string } | null>(null);
+
+  // Cache detailed screening lesions (Microaneurysms, Hemorrhages, Exudates) per record_id
+  const [lesionCache, setLesionCache] = useState<Record<string, LesionSummary>>({});
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
@@ -270,7 +309,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [dragStart, setDragStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
-  // Doctor Sign-Off & Action Form state
+  // Doctor Sign-Off & Action Form State
+  const [decisionMode, setDecisionMode] = useState<'agree' | 'override'>('agree');
   const [confirmedGrade, setConfirmedGrade] = useState<number>(0);
   const [actionStatus, setActionStatus] = useState<string>('REVIEWED');
   const [recommendedAction, setRecommendedAction] = useState<string>('Follow-up in 6 months');
@@ -281,19 +321,22 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const [reviewFormError, setReviewFormError] = useState<string | null>(null);
   const [isEditingReview, setIsEditingReview] = useState<boolean>(false);
 
-  // Repeat-Patient Visit History Comparison state
+  // Repeat-Patient Visit History Comparison
   const [patientHistory, setPatientHistory] = useState<PatientHistoryResponse | null>(null);
   const [historyLoading, setHistoryLoading] = useState<boolean>(false);
   const [comparePreviousVisit, setComparePreviousVisit] = useState<boolean>(false);
+
+  const selectedCase: GroupedVisitCase | null = selectedVisitKey
+    ? queue.find((v) => getVisitKey(v) === selectedVisitKey) ||
+      allVisits.find((v) => getVisitKey(v) === selectedVisitKey) ||
+      null
+    : null;
 
   const isCaseSignedOff = (c?: GroupedVisitCase | null, s?: DoctorQueueScanItem | null): boolean => {
     if (!c) return false;
     if (s) return Boolean(s.verified_at);
     return isVisitVerified(c);
   };
-
-  const getVisitKey = (c: DoctorQueueItem): string =>
-    c.visit_id != null ? `visit:${c.visit_id}` : `record:${c.record_id}`;
 
   const loadStats = async () => {
     try {
@@ -303,6 +346,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
         getDoctorStats().catch(() => null),
       ]);
       const groupedAll = groupQueueByVisit(rawAll);
+      setAllVisits(groupedAll);
+
       if (groupedAll.length > 0 || fallbackStats === null) {
         const totalVisits = groupedAll.length;
         const verifiedVisits = groupedAll.filter((v) => isVisitVerified(v)).length;
@@ -331,19 +376,13 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       setLoading(true);
       setError(null);
       const parsedGrade = gradeFilter !== 'ALL' ? parseInt(gradeFilter, 10) : undefined;
-      const rawItems = await getDoctorQueue(statusFilter, parsedGrade, searchTerm);
-      const groupedVisits = groupQueueByVisit(rawItems);
-      setQueue(groupedVisits);
-
-      if (groupedVisits.length > 0) {
-        const currentKey = selectedCase ? getVisitKey(selectedCase) : null;
-        const matchingVisit = currentKey
-          ? groupedVisits.find((v) => getVisitKey(v) === currentKey)
-          : null;
-        setSelectedCase(matchingVisit || groupedVisits[0]);
-      } else {
-        setSelectedCase(null);
+      const backendStatus = statusFilter === 'UNCERTAIN' ? 'ALL' : statusFilter;
+      const rawItems = await getDoctorQueue(backendStatus, parsedGrade, searchTerm);
+      let groupedVisits = groupQueueByVisit(rawItems);
+      if (statusFilter === 'UNCERTAIN') {
+        groupedVisits = groupedVisits.filter((v) => isVisitUncertain(v));
       }
+      setQueue(groupedVisits);
     } catch (err: any) {
       setError(err.message || 'Failed to fetch Doctor Cabin queue.');
     } finally {
@@ -387,9 +426,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
         ? caseItem.review_status
         : defaultPreset.reviewStatus
     );
-    setDoctorSuggestion(
-      signed ? scan?.doctor_notes || caseItem.doctor_suggestion || '' : ''
-    );
+    setDoctorSuggestion(signed ? scan?.doctor_notes || caseItem.doctor_suggestion || '' : '');
     setRecommendedAction(
       signed
         ? scan?.recommended_action || caseItem.recommended_action || defaultPreset.label
@@ -403,9 +440,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
     setReviewFormError(null);
   };
 
-  const [decisionMode, setDecisionMode] = useState<'agree' | 'override'>('agree');
-
-  // Synchronize selected visit & repeat-patient history
+  // Synchronize selected visit & repeat-patient history whenever View 2 opens or refreshes
   const prevVisitKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!selectedCase) {
@@ -463,7 +498,46 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
         setPatientHistory(null);
       }
     }
-  }, [selectedCase]);
+  }, [selectedVisitKey, selectedCase]);
+
+  // Fetch detailed screening lesions (Microaneurysms, Hemorrhages, Exudates) for active eye in View 2
+  useEffect(() => {
+    if (!selectedCase) return;
+    const eyeRecId = activeScan?.screening_record_id || selectedCase.record_id;
+    if (!eyeRecId || lesionCache[eyeRecId]) return;
+
+    let cancelled = false;
+    getScreeningDetail(eyeRecId)
+      .then((detail) => {
+        if (!cancelled && detail?.lesions) {
+          setLesionCache((prev) => ({ ...prev, [eyeRecId]: detail.lesions! }));
+        }
+      })
+      .catch(() => {
+        // Non-blocking: fall back cleanly to queue exudate counts
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCase?.record_id, activeScan?.screening_record_id]);
+
+  const handleOpenPatientDetail = (visitCase: GroupedVisitCase) => {
+    preferredEyeRef.current = null;
+    setSelectedVisitKey(getVisitKey(visitCase));
+    setSubmitSuccess(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleBackToQueue = () => {
+    setSelectedVisitKey(null);
+    setComparePreviousVisit(false);
+    setSubmitSuccess(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const handleSelectVisitScan = (scan: DoctorQueueScanItem) => {
     if (!selectedCase) return;
@@ -530,7 +604,6 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       const finalGrade = decisionMode === 'override' ? confirmedGrade : baseGrade;
       const targetScanId = activeScan?.scan_id ?? selectedCase.scan_id;
 
-      let updatedReviewStatus = actionStatus;
       let updatedReviewedAt = new Date().toISOString();
 
       if (targetScanId) {
@@ -541,12 +614,6 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
           next_followup_date: nextFollowupDate || null,
           review_status: actionStatus,
         });
-        updatedReviewStatus =
-          actionStatus === 'URGENT_FOLLOWUP'
-            ? 'URGENT_FOLLOWUP'
-            : scanRes.visit_status === 'verified'
-            ? 'REVIEWED'
-            : actionStatus;
         updatedReviewedAt = scanRes.verified_at || updatedReviewedAt;
       } else {
         const payload: DoctorReviewActionPayload = {
@@ -556,7 +623,6 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
           doctor_final_grade: finalGrade,
         };
         const res = await submitDoctorPortalReview(selectedCase.record_id, payload);
-        updatedReviewStatus = res.review_status || actionStatus;
         updatedReviewedAt = res.reviewed_at || updatedReviewedAt;
       }
 
@@ -577,7 +643,6 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
             : prev
         );
       }
-      void updatedReviewStatus;
     } catch (err: any) {
       setReviewFormError(err.message || 'Failed to save clinical verification.');
     } finally {
@@ -594,14 +659,14 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
           </div>
           <div>
             <h2 className="text-xl font-bold text-white font-heading">
-              Doctor Cabin Dashboard — Clinician Sign-In Required
+              Doctor Cabin — Clinician Sign-In Required
             </h2>
             <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-              Only licensed ophthalmologists can access the priority patient queue, review Grad-CAM heatmaps, override ICDR grades, and issue signed clinical reports.
+              Only licensed ophthalmologists can access the priority patient queue, inspect Grad-CAM heatmaps, override ICDR grades, and sign clinical reports.
             </p>
           </div>
           <div className="p-3 rounded-xl bg-slate-900 border border-white/5 text-xs text-slate-300">
-            Signed in as: <span className="font-semibold text-white">{currentUser?.full_name || 'Guest'}</span> ({currentUser?.role || 'Guest'})
+            Signed in as: <span className="font-semibold text-white">{currentUser?.full_name || 'Guest'}</span>
           </div>
           <div className="flex flex-col sm:flex-row gap-3 pt-2">
             {onOpenLoginModal && (
@@ -628,1052 +693,1251 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
     );
   }
 
-  // Match active eye screening row so eye-specific confidence & lesions update when toggling OD/OS
+  // =========================================================================
+  // VIEW 1: ALL PATIENTS QUEUE PAGE (Default Screen when selectedVisitKey === null)
+  // =========================================================================
+  if (!selectedCase) {
+    return (
+      <div className="w-full max-w-[1520px] mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5 animate-fade-in">
+        {/* Top Header & Compact Stats Bar */}
+        <div className="p-4 sm:p-5 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-400 flex items-center justify-center shrink-0">
+              <Stethoscope className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center flex-wrap gap-2">
+                <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
+                  Doctor Cabin — Patient Queue
+                </h1>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-300 border border-teal-500/30 whitespace-nowrap">
+                  {formatDoctorHeaderName(currentUser?.full_name)}
+                  {currentUser?.license_id ? ` • ${currentUser.license_id}` : ''}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Priority clinical worklist grouped per visit. High-risk and uncertain screenings appear first.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('PENDING_REVIEW')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
+                statusFilter === 'PENDING_REVIEW'
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                  : 'bg-slate-950/75 border-slate-800 text-slate-300 hover:border-amber-500/40'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5 text-amber-400" />
+              <span>Pending: {statsLoading ? '—' : stats.pending_reviews}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStatusFilter('HIGH_RISK')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
+                statusFilter === 'HIGH_RISK'
+                  ? 'bg-rose-500/20 border-rose-400 text-rose-200'
+                  : 'bg-slate-950/75 border-slate-800 text-slate-300 hover:border-rose-500/40'
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+              <span>High Risk: {statsLoading ? '—' : stats.high_risk_cases}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStatusFilter('REVIEWED')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
+                statusFilter === 'REVIEWED'
+                  ? 'bg-teal-500/20 border-teal-400 text-teal-200'
+                  : 'bg-slate-950/75 border-slate-800 text-slate-300 hover:border-teal-500/40'
+              }`}
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 text-teal-400" />
+              <span>Verified: {statsLoading ? '—' : stats.completed_reviews}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStatusFilter('ALL')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
+                statusFilter === 'ALL'
+                  ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                  : 'bg-slate-950/75 border-slate-800 text-slate-300 hover:border-sky-500/40'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5 text-sky-400" />
+              <span>Total Visits: {statsLoading ? '—' : stats.total_screenings}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                loadStats();
+                loadQueue();
+              }}
+              className="inline-flex items-center space-x-1.5 px-4 py-1.5 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:text-white transition"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>Refresh Queue</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Search & Filter Toolbar */}
+        <div className="p-4 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-lg flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          {/* Filter Tabs */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { key: 'ALL', label: 'All' },
+              { key: 'PENDING_REVIEW', label: 'Pending' },
+              { key: 'HIGH_RISK', label: 'High Risk (Grade 3–4)' },
+              { key: 'UNCERTAIN', label: 'Uncertain / Review Needed' },
+              { key: 'REVIEWED', label: 'Verified' },
+            ].map((tab) => {
+              const active = statusFilter === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setStatusFilter(tab.key)}
+                  className={`px-3.5 py-2 rounded-xl border text-xs font-semibold transition whitespace-nowrap ${
+                    active
+                      ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-sm'
+                      : 'bg-slate-950/75 text-slate-300 border-slate-800 hover:text-white hover:border-slate-700'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Search Input + ICDR Stage Filter */}
+          <div className="flex flex-col sm:flex-row gap-2.5 lg:w-[440px] shrink-0">
+            <div className="relative flex-1">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Search by Patient ID, Name, or Phone..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-teal-400"
+              />
+            </div>
+            <select
+              value={gradeFilter}
+              onChange={(e) => setGradeFilter(e.target.value)}
+              className="bg-slate-950 text-xs sm:text-sm text-white border border-slate-800 rounded-xl px-3 py-2 focus:outline-none focus:border-teal-400 shrink-0"
+            >
+              <option value="ALL">All Stages</option>
+              <option value="4">Grade 4 — Proliferative</option>
+              <option value="3">Grade 3 — Severe</option>
+              <option value="2">Grade 2 — Moderate</option>
+              <option value="1">Grade 1 — Mild</option>
+              <option value="0">Grade 0 — No DR</option>
+            </select>
+          </div>
+        </div>
+
+        {error && (
+          <div className="p-3.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 flex items-center space-x-2">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {/* Full-Width Clean Patient Table / List Cards */}
+        <div className="rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl overflow-hidden">
+          {loading ? (
+            <div className="py-20 flex flex-col items-center justify-center text-slate-400 text-xs space-y-2.5">
+              <RefreshCw className="w-6 h-6 animate-spin text-teal-400" />
+              <p>Loading priority patient queue from PostgreSQL...</p>
+            </div>
+          ) : queue.length === 0 ? (
+            <div className="py-20 px-6 flex flex-col items-center justify-center text-center text-slate-400 space-y-2">
+              <CheckCircle2 className="w-10 h-10 text-teal-400/70" />
+              <p className="text-base font-semibold text-white">No patient visits match this filter</p>
+              <p className="text-xs max-w-md text-slate-400">
+                Clear filters or submit quality-checked OD/OS scans from Reception Desk to queue a patient visit here.
+              </p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-950/90 border-b border-slate-800/80 text-[11px] uppercase tracking-wider text-slate-400">
+                    <th className="py-3.5 px-5 font-semibold">Priority &amp; Status</th>
+                    <th className="py-3.5 px-4 font-semibold">Patient Info</th>
+                    <th className="py-3.5 px-4 font-semibold">Clinical Vitals</th>
+                    <th className="py-3.5 px-4 font-semibold">Eye Grades &amp; Conformal Set</th>
+                    <th className="py-3.5 px-5 font-semibold text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 text-xs">
+                  {queue.map((visitCase) => {
+                    const tier = getVisitPriorityTier(visitCase);
+                    const verified = isVisitVerified(visitCase);
+                    const odInfo = getEyeBadgeData(visitCase, 'OD');
+                    const osInfo = getEyeBadgeData(visitCase, 'OS');
+
+                    const rowAccent =
+                      tier === 1
+                        ? 'bg-rose-950/10 hover:bg-rose-950/25'
+                        : tier === 2
+                        ? 'bg-amber-950/10 hover:bg-amber-950/25'
+                        : 'hover:bg-slate-900/60';
+
+                    return (
+                      <tr
+                        key={getVisitKey(visitCase)}
+                        onClick={() => handleOpenPatientDetail(visitCase)}
+                        className={`cursor-pointer transition-colors ${rowAccent}`}
+                      >
+                        {/* 1. Priority & Status Badge */}
+                        <td className="py-4 px-5 align-middle whitespace-nowrap">
+                          <div className="flex flex-col items-start gap-1">
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                                tier === 1
+                                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/45'
+                                  : tier === 2
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/45'
+                                  : verified
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                  : 'bg-slate-800 text-slate-300 border-slate-700'
+                              }`}
+                            >
+                              <span
+                                className={`w-2 h-2 rounded-full ${
+                                  tier === 1
+                                    ? 'bg-rose-400'
+                                    : tier === 2
+                                    ? 'bg-amber-400'
+                                    : 'bg-emerald-400'
+                                }`}
+                              />
+                              <span>
+                                {tier === 1
+                                  ? 'High Risk'
+                                  : tier === 2
+                                  ? 'Review Needed'
+                                  : verified
+                                  ? 'Verified'
+                                  : 'Routine'}
+                              </span>
+                            </span>
+                            {visitCase.created_at && (
+                              <span className="text-[11px] text-slate-500 pl-1">
+                                {new Date(visitCase.created_at).toLocaleDateString()}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* 2. Patient Info */}
+                        <td className="py-4 px-4 align-middle">
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {visitCase.patient.patient_code && (
+                                <span className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono font-semibold text-teal-300 border border-slate-700">
+                                  {visitCase.patient.patient_code}
+                                </span>
+                              )}
+                              <span className="text-sm font-bold text-white">
+                                {visitCase.patient_name}
+                              </span>
+                            </div>
+                            <div className="text-[11.5px] text-slate-400 flex items-center flex-wrap gap-x-3 gap-y-0.5">
+                              <span>
+                                {visitCase.age ? `${visitCase.age} yrs` : 'Age N/A'}
+                                {visitCase.gender ? ` / ${visitCase.gender}` : ''}
+                              </span>
+                              {visitCase.patient.phone && (
+                                <span className="font-mono text-slate-300">
+                                  {visitCase.patient.phone}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+
+                        {/* 3. Clinical Vitals */}
+                        <td className="py-4 px-4 align-middle text-[11.5px] text-slate-300 whitespace-nowrap">
+                          <div className="space-y-0.5">
+                            <div>
+                              <span className="text-slate-500">DM Duration:</span>{' '}
+                              <b className="text-white font-medium">
+                                {visitCase.patient.diabetes_years != null
+                                  ? `${visitCase.patient.diabetes_years} yrs`
+                                  : visitCase.patient.diabetes_history || 'N/A'}
+                              </b>
+                            </div>
+                            <div className="flex items-center gap-3">
+                              <span>
+                                <span className="text-slate-500">Sugar:</span>{' '}
+                                <b className="text-slate-200 font-medium">
+                                  {visitCase.patient.blood_sugar || 'N/A'}
+                                </b>
+                              </span>
+                              <span>
+                                <span className="text-slate-500">BP:</span>{' '}
+                                <b className="text-slate-200 font-medium">
+                                  {visitCase.patient.blood_pressure || 'N/A'}
+                                </b>
+                              </span>
+                            </div>
+                          </div>
+                        </td>
+
+                        {/* 4. Separate OD & OS Grades + Conformal Set */}
+                        <td className="py-4 px-4 align-middle">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {odInfo.present && (
+                              <div
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold ${
+                                  odInfo.isRetake
+                                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                                    : odInfo.grade >= 3
+                                    ? 'bg-rose-500/15 text-rose-200 border-rose-500/40'
+                                    : 'bg-slate-950 text-sky-300 border-slate-800'
+                                }`}
+                              >
+                                <span>
+                                  {odInfo.isRetake ? 'OD: Retake' : `OD: Grade ${odInfo.grade}`}
+                                </span>
+                                {!odInfo.isRetake && odInfo.predSet.length > 0 && (
+                                  <span className="text-[11px] text-slate-400">
+                                    [{odInfo.predSet.join(', ')}]
+                                  </span>
+                                )}
+                                {odInfo.verified && <Check className="w-3.5 h-3.5 text-emerald-400" />}
+                              </div>
+                            )}
+
+                            {osInfo.present && (
+                              <div
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold ${
+                                  osInfo.isRetake
+                                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                                    : osInfo.grade >= 3
+                                    ? 'bg-rose-500/15 text-rose-200 border-rose-500/40'
+                                    : 'bg-slate-950 text-cyan-300 border-slate-800'
+                                }`}
+                              >
+                                <span>
+                                  {osInfo.isRetake ? 'OS: Retake' : `OS: Grade ${osInfo.grade}`}
+                                </span>
+                                {!osInfo.isRetake && osInfo.predSet.length > 0 && (
+                                  <span className="text-[11px] text-slate-400">
+                                    [{osInfo.predSet.join(', ')}]
+                                  </span>
+                                )}
+                                {osInfo.verified && <Check className="w-3.5 h-3.5 text-emerald-400" />}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* 5. Review Patient Action */}
+                        <td className="py-4 px-5 align-middle text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenPatientDetail(visitCase);
+                            }}
+                            className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-sky-500 to-teal-400 hover:from-sky-400 hover:to-teal-300 text-slate-950 text-xs font-bold shadow-md transition active:scale-[0.98]"
+                          >
+                            <span>Review Patient</span>
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {queue.length > 0 && (
+            <div className="px-5 py-3 bg-slate-950/60 border-t border-slate-800/80 text-[11px] text-slate-400 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Showing <b className="text-white">{queue.length}</b> patient{' '}
+                {queue.length === 1 ? 'visit' : 'visits'} (Priority Ordered)
+              </span>
+              <span className="text-slate-500">
+                🔴 High Risk (Grade 3–4) • 🟡 Review Needed / Uncertain • 🟢 Routine / Verified
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // VIEW 2: PATIENT DETAIL & EYE REVIEW PAGE (Full-Width Dedicated Screen)
+  // =========================================================================
   const eyeRow: DoctorQueueItem | null =
-    selectedCase?.siblingRows?.find((r) =>
-      activeScan ? r.scan_id === activeScan.scan_id : false
-    ) ||
-    selectedCase ||
-    null;
+    selectedCase.siblingRows?.find((r) => (activeScan ? r.scan_id === activeScan.scan_id : false)) ||
+    selectedCase;
 
   const inspectQualityStatus = String(
-    activeScan?.quality_status || eyeRow?.quality_status || 'PASS'
+    activeScan?.quality_status || eyeRow.quality_status || 'PASS'
   ).toUpperCase();
   const inspectIsRetake = inspectQualityStatus !== 'PASS';
-  const inspectQualityScore = activeScan?.quality_score ?? eyeRow?.quality_score;
+  const inspectQualityScore = activeScan?.quality_score ?? eyeRow.quality_score;
 
   const inspectAiGrade =
     activeScan?.predicted_grade ??
     activeScan?.ai_icdr_grade ??
-    eyeRow?.predicted_grade ??
-    eyeRow?.icdr_grade ??
+    eyeRow.predicted_grade ??
+    eyeRow.icdr_grade ??
     0;
   const inspectPredSet: number[] =
     Array.isArray(activeScan?.prediction_set) && activeScan.prediction_set.length > 0
       ? activeScan.prediction_set
-      : Array.isArray(eyeRow?.prediction_set) && eyeRow.prediction_set.length > 0
+      : Array.isArray(eyeRow.prediction_set) && eyeRow.prediction_set.length > 0
       ? eyeRow.prediction_set
       : inspectIsRetake
       ? []
       : [inspectAiGrade];
   const inspectLowConfidence = Boolean(
     activeScan?.needs_doctor_review ??
-      eyeRow?.needs_doctor_review ??
-      eyeRow?.is_uncertain ??
+      eyeRow.needs_doctor_review ??
+      eyeRow.is_uncertain ??
       inspectPredSet.length > 1
   );
-  const inspectClinicalSummary = activeScan?.clinical_summary ?? eyeRow?.clinical_summary ?? null;
+  const inspectClinicalSummary = activeScan?.clinical_summary ?? eyeRow.clinical_summary ?? null;
   const inspectUncertainty =
-    activeScan?.uncertainty_score ?? eyeRow?.uncertainty_score ?? eyeRow?.entropy ?? 0;
+    activeScan?.uncertainty_score ?? eyeRow.uncertainty_score ?? eyeRow.entropy ?? 0;
 
-  const rawUrl = activeScan?.original_image_url || eyeRow?.raw_image_url;
-  const heatmapUrl = activeScan?.gradcam_image_url || eyeRow?.heatmap_image_url;
+  const rawUrl = activeScan?.original_image_url || eyeRow.raw_image_url;
+  const heatmapUrl = activeScan?.gradcam_image_url || eyeRow.heatmap_image_url;
 
-  // Locate previous visit & matching eye scan for repeat-patient comparison
-  const currentVisitId = selectedCase?.visit_id;
-  const previousVisits = (patientHistory?.visits || []).filter((v) => v.visit_id !== currentVisitId);
-  const previousVisit = previousVisits[0] || null;
+  const eyeRecId = activeScan?.screening_record_id || eyeRow.record_id;
+  const cachedLesions = eyeRecId ? lesionCache[eyeRecId] : undefined;
+  const maCount = cachedLesions?.microaneurysm_count ?? 0;
+  const hemCount = cachedLesions?.hemorrhage_count ?? 0;
+  const hardExCount = cachedLesions?.hard_exudate_count ?? eyeRow.hard_exudates ?? 0;
+  const softExCount = cachedLesions?.soft_exudate_count ?? eyeRow.soft_exudates ?? 0;
+
   const targetEyeCode =
     activeScan?.eye_side ||
-    (String(eyeRow?.eye_side || '').toUpperCase().includes('OS') ? 'OS' : 'OD');
+    (String(eyeRow.eye_side || '').toUpperCase().includes('OS') ? 'OS' : 'OD');
+
+  // Next pending patient (excluding current visit) & sibling unverified eye on current visit
+  const currentKey = getVisitKey(selectedCase);
+  const pendingCandidates = allVisits.filter(
+    (v) => getVisitKey(v) !== currentKey && !isVisitVerified(v)
+  );
+  const nextPendingVisit = pendingCandidates[0] || null;
+  const otherPendingScan =
+    (selectedCase.visit_scans || []).find(
+      (s) => s.scan_id !== activeScan?.scan_id && !s.verified_at
+    ) || null;
+
+  // Locate previous visit & matching eye scan for repeat-patient comparison
+  const currentVisitId = selectedCase.visit_id;
+  const previousVisits = (patientHistory?.visits || []).filter((v) => v.visit_id !== currentVisitId);
+  const previousVisit = previousVisits[0] || null;
   const previousEyeScan = previousVisit
     ? previousVisit.scans.find((s) => s.eye_side === targetEyeCode) || previousVisit.scans[0] || null
     : null;
   const hasMultipleVisits = (patientHistory?.visit_count ?? 0) >= 2 && Boolean(previousVisit);
 
   return (
-    <div className="w-full max-w-[1720px] mx-auto px-4 sm:px-6 space-y-4 animate-fade-in">
-      {/* Compact Single-Row Clinical Header Bar */}
-      <div className="px-4 sm:px-5 py-3 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-lg flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-        {/* Left: Dashboard Title & Clinician Badge */}
-        <div className="flex items-center flex-wrap gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-400 flex items-center justify-center shrink-0">
-            <Stethoscope className="w-4 h-4" />
-          </div>
-          <div className="flex items-center flex-wrap gap-2 min-w-0">
-            <h1 className="text-base sm:text-lg font-bold text-white tracking-tight">
-              Doctor Cabin Dashboard
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-300 border border-teal-500/30 whitespace-nowrap">
-              {formatDoctorHeaderName(currentUser?.full_name)}
-              {currentUser?.license_id ? ` • ${currentUser.license_id}` : ''}
-            </span>
-          </div>
-        </div>
+    <div className="w-full max-w-[1600px] mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5 animate-fade-in">
+      {/* Top Action Strip: Back to Patient List + Next Pending Patient */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={handleBackToQueue}
+          className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-[#0b1324] hover:bg-slate-900 border border-slate-700/90 text-xs sm:text-sm font-semibold text-white transition shadow-sm"
+        >
+          <ArrowLeft className="w-4 h-4 text-sky-400" />
+          <span>Back to Patient List</span>
+        </button>
 
-        {/* Right: Sleek Inline Stat Pills + Refresh Queue */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        {nextPendingVisit && (
           <button
             type="button"
-            onClick={() => setStatusFilter('PENDING_REVIEW')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
-              statusFilter === 'PENDING_REVIEW'
-                ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-amber-500/40'
-            }`}
+            onClick={() => handleOpenPatientDetail(nextPendingVisit)}
+            className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-amber-200 text-xs sm:text-sm font-semibold transition"
           >
-            <Clock className="w-3.5 h-3.5 text-amber-400" />
-            <span>Pending: {statsLoading ? '—' : stats.pending_reviews}</span>
+            <span>Next Pending Patient: {nextPendingVisit.patient_name}</span>
+            <ArrowRight className="w-4 h-4 text-amber-300" />
           </button>
-
-          <button
-            type="button"
-            onClick={() => setStatusFilter('HIGH_RISK')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
-              statusFilter === 'HIGH_RISK'
-                ? 'bg-rose-500/20 border-rose-400 text-rose-200'
-                : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-rose-500/40'
-            }`}
-          >
-            <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
-            <span>High Risk: {statsLoading ? '—' : stats.high_risk_cases}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setStatusFilter('REVIEWED')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
-              statusFilter === 'REVIEWED'
-                ? 'bg-teal-500/20 border-teal-400 text-teal-200'
-                : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-teal-500/40'
-            }`}
-          >
-            <CheckCircle2 className="w-3.5 h-3.5 text-teal-400" />
-            <span>Verified: {statsLoading ? '—' : stats.completed_reviews}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setStatusFilter('ALL')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
-              statusFilter === 'ALL'
-                ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-sky-500/40'
-            }`}
-          >
-            <Eye className="w-3.5 h-3.5 text-sky-400" />
-            <span>Total Visits: {statsLoading ? '—' : stats.total_screenings}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              loadStats();
-              loadQueue();
-            }}
-            className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:text-white transition"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh Queue</span>
-          </button>
-        </div>
+        )}
       </div>
 
-      {error && (
-        <div className="p-3.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200">
-          {error}
-        </div>
-      )}
-
-      {/* Main Clinical Workspace: Sticky Left Visit Queue + Wide Right Diagnostic Stage */}
-      <div className="flex flex-col lg:flex-row items-start gap-6">
-        {/* LEFT SIDEBAR: Fixed Width Sticky Patient Visit Queue (1 Card per Visit) */}
-        <aside className="w-full lg:w-[340px] shrink-0 lg:sticky lg:top-20 max-h-[calc(100vh-6rem)] flex flex-col bg-[#0b1324] border border-slate-800/80 rounded-2xl p-4 shadow-xl">
-          <div className="shrink-0 space-y-2.5 pb-3 border-b border-slate-800/80">
-            <div className="grid grid-cols-4 gap-1 p-1 bg-slate-950 rounded-xl border border-slate-800/80 text-[11px] font-medium">
-              {[
-                { key: 'ALL', label: 'All' },
-                { key: 'PENDING_REVIEW', label: `Pending` },
-                { key: 'HIGH_RISK', label: 'High Risk' },
-                { key: 'REVIEWED', label: 'Verified' },
-              ].map((t) => (
-                <button
-                  key={t.key}
-                  type="button"
-                  onClick={() => setStatusFilter(t.key)}
-                  className={`py-1.5 px-1.5 rounded-lg transition text-center truncate ${
-                    statusFilter === t.key
-                      ? 'bg-sky-500 text-slate-950 font-bold'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex gap-2">
-              <div className="relative flex-1">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
-                <input
-                  type="text"
-                  placeholder="Search patient, ID, phone..."
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-teal-400"
-                />
-              </div>
-              <select
-                value={gradeFilter}
-                onChange={(e) => setGradeFilter(e.target.value)}
-                className="bg-slate-950 text-xs text-white border border-slate-800 rounded-xl px-2.5 py-1.5 focus:outline-none focus:border-teal-400"
-              >
-                <option value="ALL">All Stages</option>
-                <option value="4">Grade 4</option>
-                <option value="3">Grade 3</option>
-                <option value="2">Grade 2</option>
-                <option value="1">Grade 1</option>
-                <option value="0">Grade 0</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="flex-1 min-h-[200px] overflow-y-auto py-3 pr-1 space-y-2.5">
-            {loading ? (
-              <div className="py-12 flex flex-col items-center justify-center text-slate-400 text-xs space-y-2">
-                <RefreshCw className="w-5 h-5 animate-spin text-teal-400" />
-                <p>Loading priority patient visits...</p>
-              </div>
-            ) : queue.length === 0 ? (
-              <div className="py-10 px-4 flex flex-col items-center justify-center text-center text-slate-400 text-xs space-y-1.5 rounded-xl bg-slate-950/60 border border-slate-800/80">
-                <CheckCircle2 className="w-7 h-7 text-teal-400 opacity-70" />
-                <p className="font-semibold text-slate-200">No patient visits in this view.</p>
-                <p className="text-[11px] text-slate-400">
-                  Cleared OD/OS scans submitted from Reception Desk appear here grouped by visit.
-                </p>
-              </div>
-            ) : (
-              queue.map((visitCase) => {
-                const isSelected = selectedCase ? getVisitKey(selectedCase) === getVisitKey(visitCase) : false;
-                const tier = getVisitPriorityTier(visitCase);
-                const verified = isVisitVerified(visitCase);
-                const odInfo = getEyeBadgeData(visitCase, 'OD');
-                const osInfo = getEyeBadgeData(visitCase, 'OS');
-
-                const cardStyle = isSelected
-                  ? 'ring-2 ring-teal-400/85 bg-slate-900 border-teal-400/70'
-                  : tier === 1
-                  ? 'border-rose-500/50 bg-rose-950/20 hover:bg-rose-950/35'
-                  : tier === 2
-                  ? 'border-amber-500/50 bg-amber-950/20 hover:bg-amber-950/35'
-                  : 'border-slate-800/80 bg-slate-950/60 hover:bg-slate-900/70';
-
-                return (
-                  <button
-                    key={getVisitKey(visitCase)}
-                    type="button"
-                    onClick={() => setSelectedCase(visitCase)}
-                    className={`w-full text-left p-3.5 rounded-xl border transition space-y-2 ${cardStyle}`}
-                  >
-                    {/* Top Line: Priority Dot + Patient ID + Name + Status Pill */}
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                            tier === 1
-                              ? 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.75)]'
-                              : tier === 2
-                              ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.65)]'
-                              : 'bg-emerald-400'
-                          }`}
-                        />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            {visitCase.patient.patient_code && (
-                              <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-teal-300 border border-slate-700 shrink-0">
-                                {visitCase.patient.patient_code}
-                              </span>
-                            )}
-                            <span className="font-semibold text-white text-xs sm:text-sm truncate">
-                              {visitCase.patient_name}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-400 mt-0.5 truncate">
-                            {visitCase.age ? `${visitCase.age} yrs` : 'Age N/A'}
-                            {visitCase.gender ? `, ${visitCase.gender}` : ''}
-                            {visitCase.created_at
-                              ? ` • ${new Date(visitCase.created_at).toLocaleDateString()}`
-                              : ''}
-                          </div>
-                        </div>
-                      </div>
-
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 whitespace-nowrap ${
-                          tier === 1
-                            ? 'bg-rose-500/20 text-rose-300 border-rose-500/45'
-                            : tier === 2
-                            ? 'bg-amber-500/20 text-amber-300 border-amber-500/45'
-                            : verified
-                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                            : 'bg-slate-800 text-slate-300 border-slate-700'
-                        }`}
-                      >
-                        {tier === 1
-                          ? 'High Risk'
-                          : tier === 2
-                          ? 'Review Needed'
-                          : verified
-                          ? 'Verified'
-                          : 'Routine'}
-                      </span>
-                    </div>
-
-                    {/* Eye Status Badges Line (OD & OS in one clean row) */}
-                    <div className="flex items-center flex-wrap gap-1.5 pt-0.5">
-                      {odInfo.present && (
-                        <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold border ${
-                            odInfo.isRetake
-                              ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
-                              : odInfo.grade >= 3
-                              ? 'bg-rose-500/15 text-rose-200 border-rose-500/40'
-                              : 'bg-slate-900 text-sky-300 border-slate-700'
-                          }`}
-                        >
-                          <span>{odInfo.isRetake ? 'OD: Retake' : `OD: G${odInfo.grade}`}</span>
-                          {odInfo.verified && <Check className="w-3 h-3 text-emerald-400" />}
-                        </span>
-                      )}
-                      {osInfo.present && (
-                        <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold border ${
-                            osInfo.isRetake
-                              ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
-                              : osInfo.grade >= 3
-                              ? 'bg-rose-500/15 text-rose-200 border-rose-500/40'
-                              : 'bg-slate-900 text-cyan-300 border-slate-700'
-                          }`}
-                        >
-                          <span>{osInfo.isRetake ? 'OS: Retake' : `OS: G${osInfo.grade}`}</span>
-                          {osInfo.verified && <Check className="w-3 h-3 text-emerald-400" />}
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })
+      {/* Patient Context Strip */}
+      <div className="p-4 sm:p-5 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+        <div className="min-w-0 space-y-1.5">
+          <div className="flex items-center flex-wrap gap-2">
+            {selectedCase.patient.patient_code && (
+              <span className="px-2.5 py-0.5 rounded-md bg-teal-500/15 border border-teal-500/35 text-xs font-mono font-bold text-teal-300">
+                {selectedCase.patient.patient_code}
+              </span>
+            )}
+            <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
+              {selectedCase.patient_name}
+            </h1>
+            {selectedCase.age && (
+              <span className="text-xs sm:text-sm text-slate-400">
+                ({selectedCase.age} yrs, {selectedCase.gender})
+              </span>
+            )}
+            {inspectLowConfidence && (
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/50">
+                Low Confidence – Doctor Review Required
+              </span>
             )}
           </div>
 
-          <div className="shrink-0 pt-2.5 border-t border-slate-800/80 text-[11px] text-slate-400 flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-400">
+            {selectedCase.patient.phone && (
+              <span>
+                Phone:{' '}
+                <b className="text-slate-200 font-mono font-medium">{selectedCase.patient.phone}</b>
+              </span>
+            )}
             <span>
-              {queue.length} {queue.length === 1 ? 'visit' : 'visits'}
+              Diabetes Duration:{' '}
+              <b className="text-slate-200 font-medium">
+                {selectedCase.patient.diabetes_years != null
+                  ? `${selectedCase.patient.diabetes_years} yrs`
+                  : selectedCase.patient.diabetes_history || 'N/A'}
+              </b>
             </span>
-            <span className="text-slate-500">🔴 High • 🟡 Uncertain • 🟢 Routine</span>
+            <span>
+              Blood Sugar:{' '}
+              <b className="text-slate-200 font-medium">
+                {selectedCase.patient.blood_sugar || 'N/A'}
+              </b>
+            </span>
+            <span>
+              Blood Pressure:{' '}
+              <b className="text-slate-200 font-medium">
+                {selectedCase.patient.blood_pressure || 'N/A'}
+              </b>
+            </span>
           </div>
-        </aside>
+        </div>
 
-        {/* RIGHT STAGE: Wide Clinical Inspection, Side-by-Side Viewer & 2-Col Bottom Assessment */}
-        <section className="flex-1 min-w-0 w-full space-y-5">
-          {!selectedCase ? (
-            <div className="min-h-[460px] rounded-2xl bg-[#0b1324] border border-slate-800/80 p-8 flex flex-col items-center justify-center text-center shadow-xl space-y-3">
-              <div className="w-14 h-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-500">
-                <Stethoscope className="w-7 h-7" />
-              </div>
-              <h3 className="text-base font-semibold text-white">No Patient Visit Selected</h3>
-              <p className="text-xs max-w-md text-slate-400 leading-relaxed">
-                Select a patient visit from the priority queue on the left—or submit OD/OS retinal images from Reception Desk—to review fundus photos, Grad-CAM heatmaps, and issue clinical sign-off.
-              </p>
-            </div>
-          ) : (
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
+          <a
+            href={
+              resolveAssetUrl(
+                selectedCase.visit_id
+                  ? `/api/visits/${selectedCase.visit_id}/report.pdf`
+                  : `/api/v1/screenings/${selectedCase.record_id}/report.pdf`
+              ) || '#'
+            }
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 text-xs font-semibold transition"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>1-Click PDF Report</span>
+          </a>
+
+          {hasMultipleVisits && (
+            <button
+              type="button"
+              onClick={() => setComparePreviousVisit((v) => !v)}
+              className={`inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl border text-xs font-semibold transition ${
+                comparePreviousVisit
+                  ? 'bg-sky-500 text-slate-950 border-sky-400'
+                  : 'bg-slate-900 border-sky-500/35 text-sky-300 hover:bg-sky-500/15'
+              }`}
+            >
+              <GitCompare className="w-3.5 h-3.5" />
+              <span>Compare Previous Visit</span>
+            </button>
+          )}
+
+          {selectedCase.patient.phone && (
             <>
-              {/* 1. Patient Context Strip */}
-              <div className="p-4 sm:p-5 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl flex flex-col xl:flex-row xl:items-center justify-between gap-4">
-                <div className="min-w-0 space-y-1.5">
-                  <div className="flex items-center flex-wrap gap-2">
-                    {selectedCase.patient.patient_code && (
-                      <span className="px-2.5 py-0.5 rounded-md bg-teal-500/15 border border-teal-500/35 text-xs font-mono font-bold text-teal-300">
-                        {selectedCase.patient.patient_code}
-                      </span>
-                    )}
-                    <h2 className="text-lg font-bold text-white tracking-tight">
-                      {selectedCase.patient_name}
-                    </h2>
-                    {selectedCase.age && (
-                      <span className="text-xs text-slate-400">
-                        ({selectedCase.age} yrs, {selectedCase.gender})
-                      </span>
-                    )}
-                    {inspectLowConfidence && (
-                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/50">
-                        Low Confidence – Doctor Review Required
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400">
-                    <span>
-                      Diabetes:{' '}
-                      <b className="text-slate-200 font-medium">
-                        {selectedCase.patient.diabetes_years != null
-                          ? `${selectedCase.patient.diabetes_years} yrs`
-                          : selectedCase.patient.diabetes_history || 'N/A'}
-                      </b>
-                    </span>
-                    <span>
-                      Blood Sugar:{' '}
-                      <b className="text-slate-200 font-medium">
-                        {selectedCase.patient.blood_sugar || 'N/A'}
-                      </b>
-                    </span>
-                    <span>
-                      Blood Pressure:{' '}
-                      <b className="text-slate-200 font-medium">
-                        {selectedCase.patient.blood_pressure || 'N/A'}
-                      </b>
-                    </span>
-                    {selectedCase.patient.phone && (
-                      <span>
-                        Phone:{' '}
-                        <b className="text-slate-200 font-mono font-medium">
-                          {selectedCase.patient.phone}
-                        </b>
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 flex-wrap shrink-0">
-                  <a
-                    href={
-                      resolveAssetUrl(
-                        selectedCase.visit_id
-                          ? `/api/visits/${selectedCase.visit_id}/report.pdf`
-                          : `/api/v1/screenings/${selectedCase.record_id}/report.pdf`
-                      ) || '#'
-                    }
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 text-xs font-semibold transition"
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    <span>1-Click PDF Report</span>
-                  </a>
-
-                  {hasMultipleVisits && (
-                    <button
-                      type="button"
-                      onClick={() => setComparePreviousVisit((v) => !v)}
-                      className={`inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl border text-xs font-semibold transition ${
-                        comparePreviousVisit
-                          ? 'bg-sky-500 text-slate-950 border-sky-400'
-                          : 'bg-slate-900 border-sky-500/35 text-sky-300 hover:bg-sky-500/15'
-                      }`}
-                    >
-                      <GitCompare className="w-3.5 h-3.5" />
-                      <span>Compare Previous Visit</span>
-                    </button>
-                  )}
-
-                  {selectedCase.patient.phone && (
-                    <>
-                      <a
-                        href={`tel:${selectedCase.patient.phone.replace(/[^0-9+]/g, '')}`}
-                        className="inline-flex items-center space-x-1 px-3 py-2 rounded-xl bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/35 text-teal-300 text-xs font-semibold transition"
-                      >
-                        <Phone className="w-3.5 h-3.5" />
-                        <span>Call</span>
-                      </a>
-                      <a
-                        href={`https://wa.me/${selectedCase.patient.phone.replace(/[^0-9]/g, '')}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center space-x-1 px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-semibold transition"
-                      >
-                        <MessageSquare className="w-3.5 h-3.5" />
-                        <span>WhatsApp</span>
-                      </a>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* 2. Generous Side-by-Side Fundus & Grad-CAM Viewer Card */}
-              <div className="p-4 sm:p-5 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl space-y-4">
-                {/* Viewer Toolbar: Eye Tabs + Sync Zoom/Pan/Reset */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    {selectedCase.visit_scans && selectedCase.visit_scans.length > 0 ? (
-                      selectedCase.visit_scans.map((scan) => {
-                        const isCurrent = (activeScan?.scan_id ?? selectedCase.scan_id) === scan.scan_id;
-                        const scanGrade = scan.doctor_override_grade ?? scan.predicted_grade ?? scan.ai_icdr_grade;
-                        return (
-                          <button
-                            key={scan.scan_id}
-                            type="button"
-                            onClick={() => handleSelectVisitScan(scan)}
-                            className={`px-3.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center space-x-2 transition ${
-                              isCurrent
-                                ? 'bg-teal-500/20 border-teal-400 text-white shadow-sm'
-                                : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
-                            }`}
-                          >
-                            <span>{scan.eye_side === 'OD' ? 'OD (Right Eye)' : 'OS (Left Eye)'}</span>
-                            <span className="font-mono text-[11px] text-sky-300">
-                              {scan.quality_status && scan.quality_status !== 'PASS'
-                                ? 'Retake'
-                                : `G${scanGrade}`}
-                            </span>
-                            {scan.verified_at && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
-                          </button>
-                        );
-                      })
-                    ) : (
-                      <span className="px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs font-semibold text-teal-300">
-                        {selectedCase.eye_side}
-                      </span>
-                    )}
-                    {historyLoading && (
-                      <span className="text-[11px] text-slate-500 ml-1">Checking prior visits...</span>
-                    )}
-                  </div>
-
-                  {/* Synchronized Zoom (1x–4x), Pan & Reset */}
-                  <div className="flex items-center space-x-1.5 text-xs">
-                    <span className="text-slate-400 text-[11px] mr-1">Sync Zoom / Pan:</span>
-                    <button
-                      type="button"
-                      onClick={handleZoomOut}
-                      disabled={zoom <= 1}
-                      className="p-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 transition"
-                      title="Zoom Out"
-                    >
-                      <ZoomOut className="w-3.5 h-3.5" />
-                    </button>
-                    <span className="font-mono text-[11px] text-teal-300 w-11 text-center font-semibold">
-                      {zoom.toFixed(1)}x
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleZoomIn}
-                      disabled={zoom >= 4}
-                      className="p-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 transition"
-                      title="Zoom In (up to 4x)"
-                    >
-                      <ZoomIn className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleResetView}
-                      disabled={zoom === 1 && pan.x === 0 && pan.y === 0}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-300 hover:text-white disabled:opacity-40 flex items-center space-x-1 transition"
-                      title="Reset View"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>Reset</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Balanced Large Side-by-Side Viewing Frames */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {[
-                    {
-                      title: `Original Fundus Photo (${targetEyeCode})`,
-                      url: rawUrl,
-                      emptyText: 'Original retinal photograph unavailable',
-                      isHeatmap: false,
-                    },
-                    {
-                      title: `Grad-CAM Lesion Heatmap (${targetEyeCode})`,
-                      url: heatmapUrl,
-                      emptyText: inspectIsRetake
-                        ? `Retake requested (${inspectQualityStatus}) — heatmap skipped`
-                        : 'Grad-CAM heatmap unavailable',
-                      isHeatmap: true,
-                    },
-                  ].map((pane) => (
-                    <div key={pane.title} className="space-y-2">
-                      <div className="flex items-center justify-between text-xs font-semibold text-slate-300 px-0.5">
-                        <span>{pane.title}</span>
-                        {zoom > 1 ? (
-                          <span className="text-[11px] text-sky-400">Drag image to pan both views</span>
-                        ) : (
-                          <span className="text-[11px] text-slate-500">
-                            {pane.isHeatmap ? 'Model Attention Map' : 'Raw Capture'}
-                          </span>
-                        )}
-                      </div>
-                      <div
-                        onMouseDown={handleMouseDown}
-                        onMouseMove={handleMouseMove}
-                        onMouseUp={handleMouseUp}
-                        onMouseLeave={handleMouseUp}
-                        className={`relative aspect-[4/3] min-h-[380px] lg:min-h-[430px] w-full rounded-xl overflow-hidden bg-slate-950 border border-slate-800/80 flex items-center justify-center select-none ${
-                          zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
-                        }`}
-                      >
-                        {pane.url ? (
-                          <img
-                            src={resolveAssetUrl(pane.url)}
-                            alt={pane.title}
-                            draggable={false}
-                            style={{
-                              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                              transition: isDragging ? 'none' : 'transform 0.12s ease-out',
-                            }}
-                            className="w-full h-full object-contain pointer-events-none"
-                          />
-                        ) : (
-                          <span className="text-xs text-slate-500 px-4 text-center">{pane.emptyText}</span>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Repeat-Patient Visit History Comparison Drawer */}
-                {comparePreviousVisit && previousVisit && (
-                  <div className="p-4 rounded-xl bg-sky-950/25 border border-sky-500/40 space-y-3">
-                    <div className="flex items-center justify-between gap-2 border-b border-sky-500/20 pb-2">
-                      <div className="flex items-center space-x-2 text-xs font-bold text-sky-200">
-                        <GitCompare className="w-4 h-4 text-sky-400" />
-                        <span>Repeat-Patient Longitudinal Comparison ({targetEyeCode})</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setComparePreviousVisit(false)}
-                        className="text-[11px] text-slate-300 hover:text-white underline"
-                      >
-                        Close Comparison
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                      <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-slate-300">
-                            Previous Visit ({new Date(previousVisit.visit_date).toLocaleDateString()})
-                          </span>
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-sky-300 border border-slate-700">
-                            Verified Grade {previousEyeScan?.verified_grade ?? '-'}
-                          </span>
-                        </div>
-                        <div className="h-52 rounded-lg overflow-hidden bg-black flex items-center justify-center border border-slate-800">
-                          {previousEyeScan?.original_image_url ? (
-                            <img
-                              src={resolveAssetUrl(previousEyeScan.original_image_url)}
-                              alt="Previous Visit Scan"
-                              className="w-full h-full object-contain"
-                            />
-                          ) : (
-                            <span className="text-slate-500 text-[11px]">No prior image</span>
-                          )}
-                        </div>
-                        {previousEyeScan?.doctor_notes && (
-                          <p className="text-[11px] text-slate-300">Notes: {previousEyeScan.doctor_notes}</p>
-                        )}
-                      </div>
-
-                      <div className="p-3.5 rounded-xl bg-slate-950/80 border border-teal-500/35 space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-teal-200">
-                            Current Visit (
-                            {selectedCase.created_at
-                              ? new Date(selectedCase.created_at).toLocaleDateString()
-                              : 'Today'}
-                            )
-                          </span>
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-teal-500/20 text-teal-200 border border-teal-500/40">
-                            Grade {activeScan?.doctor_override_grade ?? inspectAiGrade}
-                          </span>
-                        </div>
-                        <div className="h-52 rounded-lg overflow-hidden bg-black flex items-center justify-center border border-slate-800">
-                          {rawUrl ? (
-                            <img
-                              src={resolveAssetUrl(rawUrl)}
-                              alt="Current Visit Scan"
-                              className="w-full h-full object-contain"
-                            />
-                          ) : (
-                            <span className="text-slate-500 text-[11px]">No current image</span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-slate-300">
-                          Conformal Set: [{inspectPredSet.join(', ')}] • Uncertainty:{' '}
-                          {inspectUncertainty.toFixed(3)}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* 3. Side-by-Side 2-Column Bottom Grid: AI Diagnostic Summary (50%) vs Doctor Sign-Off (50%) */}
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-stretch">
-                {/* LEFT COLUMN (50%): Read-Only AI Diagnostic Summary */}
-                <div className="p-5 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl flex flex-col justify-between space-y-4">
-                  <div className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800/80">
-                      <div className="flex items-center space-x-2">
-                        <ShieldCheck className="w-4 h-4 text-sky-400" />
-                        <h3 className="text-sm font-bold text-white">AI Diagnostic Summary</h3>
-                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-slate-900 text-slate-400 border border-slate-800">
-                          Read-Only
-                        </span>
-                      </div>
-
-                      {inspectIsRetake ? (
-                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/45">
-                          Retake: {inspectQualityStatus}
-                        </span>
-                      ) : inspectLowConfidence || inspectPredSet.length > 1 ? (
-                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/50">
-                          Review Required — [{inspectPredSet.join(', ')}]
-                        </span>
-                      ) : (
-                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
-                          High Confidence
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Conformal & Staging Metrics Grid */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                      <div className="p-3 rounded-xl bg-slate-950/75 border border-slate-800/80">
-                        <span className="text-[11px] text-slate-400 block">AI ICDR Grade</span>
-                        <span className="font-bold text-base text-white mt-0.5 block">
-                          {inspectIsRetake ? '—' : `Grade ${inspectAiGrade}`}
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-xl bg-slate-950/75 border border-slate-800/80">
-                        <span className="text-[11px] text-slate-400 block">Conformal Set</span>
-                        <span className="font-mono font-bold text-base text-teal-300 mt-0.5 block">
-                          [{inspectPredSet.join(', ')}]
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-xl bg-slate-950/75 border border-slate-800/80">
-                        <span className="text-[11px] text-slate-400 block">Uncertainty</span>
-                        <span className="font-mono font-semibold text-base text-sky-300 mt-0.5 block">
-                          {inspectUncertainty.toFixed(3)}
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-xl bg-slate-950/75 border border-slate-800/80">
-                        <span className="text-[11px] text-slate-400 block">AI Confidence</span>
-                        <span className="font-mono font-bold text-base text-emerald-300 mt-0.5 block">
-                          {((eyeRow?.model_confidence ?? selectedCase.model_confidence) * 100).toFixed(1)}%
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Lesion Burden & Quality Gate Strip */}
-                    <div className="grid grid-cols-3 gap-2.5 text-xs">
-                      <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/80 flex items-center justify-between">
-                        <span className="text-slate-400">Hard Exudates</span>
-                        <b className="font-mono text-white">
-                          {eyeRow?.hard_exudates ?? selectedCase.hard_exudates ?? 0}
-                        </b>
-                      </div>
-                      <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/80 flex items-center justify-between">
-                        <span className="text-slate-400">Soft Exudates</span>
-                        <b className="font-mono text-white">
-                          {eyeRow?.soft_exudates ?? selectedCase.soft_exudates ?? 0}
-                        </b>
-                      </div>
-                      <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/80 flex items-center justify-between">
-                        <span className="text-slate-400">Quality Gate</span>
-                        <b className={`font-mono ${inspectIsRetake ? 'text-rose-300' : 'text-emerald-300'}`}>
-                          {inspectQualityScore != null
-                            ? `${inspectQualityStatus} (${Math.round(inspectQualityScore * 100)}%)`
-                            : inspectQualityStatus}
-                        </b>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Grounded Clinical Impression Box */}
-                  <div className="p-3.5 rounded-xl bg-slate-950/80 border border-sky-500/20 text-xs space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
-                        Grounded Clinical Impression
-                      </span>
-                      {inspectClinicalSummary?.source && (
-                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-900 text-slate-300 border border-slate-800">
-                          {inspectClinicalSummary.source === 'local_llm' ? 'Local AI' : 'Clinical Protocol'}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-slate-200 leading-relaxed">
-                      {inspectClinicalSummary?.clinical_impression ||
-                        `Automated screening suggests ICDR Grade ${inspectAiGrade} (${selectedCase.stage_label}).`}
-                    </p>
-                    {inspectClinicalSummary?.recommended_next_step && (
-                      <p className="text-[11px] text-teal-300/95 pt-1 border-t border-slate-800/80">
-                        <b>AI Suggested Protocol:</b> {inspectClinicalSummary.recommended_next_step}
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                {/* RIGHT COLUMN (50%): Interactive Doctor Sign-Off & Next-Step Plan */}
-                {isCaseSignedOff(selectedCase, activeScan) && !isEditingReview ? (
-                  <div className="p-5 rounded-2xl bg-emerald-950/25 border border-emerald-500/45 shadow-xl flex flex-col justify-between space-y-4">
-                    <div className="space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/20 pb-3">
-                        <div className="flex items-center space-x-2 text-sm font-bold text-emerald-300">
-                          <CheckCircle2 className="w-4 h-4" />
-                          <span>
-                            Verified &amp; Signed ({targetEyeCode}) — Final Grade{' '}
-                            {activeScan?.doctor_override_grade ??
-                              selectedCase.doctor_final_grade ??
-                              inspectAiGrade}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDoctorSuggestion(
-                              activeScan?.doctor_notes || selectedCase.doctor_suggestion || ''
-                            );
-                            setRecommendedAction(
-                              activeScan?.recommended_action ||
-                                selectedCase.recommended_action ||
-                                PRESET_CLINICAL_ACTIONS[0].label
-                            );
-                            setNextFollowupDate(
-                              selectedCase.next_followup_date || computeFollowUpIsoDate(6)
-                            );
-                            setIsEditingReview(true);
-                          }}
-                          className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-emerald-400/35 text-xs font-semibold text-emerald-200 transition"
-                        >
-                          Edit Verification
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                        <div className="p-3 rounded-xl bg-slate-950/65 border border-emerald-500/20">
-                          <span className="text-slate-400 text-[11px] block">Recommended Next Step</span>
-                          <span className="font-semibold text-teal-200 mt-1 block">
-                            {activeScan?.recommended_action ||
-                              selectedCase.recommended_action ||
-                              'Routine follow-up'}
-                          </span>
-                        </div>
-                        <div className="p-3 rounded-xl bg-slate-950/65 border border-emerald-500/20">
-                          <span className="text-slate-400 text-[11px] block">Next Follow-Up Date</span>
-                          <span className="font-mono text-white mt-1 block">
-                            {selectedCase.next_followup_date || 'Not set'}
-                          </span>
-                        </div>
-                        <div className="p-3 rounded-xl bg-slate-950/65 border border-emerald-500/20">
-                          <span className="text-slate-400 text-[11px] block">Verified By</span>
-                          <span className="text-slate-200 mt-1 block">
-                            {selectedCase.reviewed_by_doctor_name || currentUser?.full_name}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {(activeScan?.doctor_notes || selectedCase.doctor_suggestion) && (
-                      <div className="p-3.5 rounded-xl bg-slate-950/75 border border-slate-800 text-xs text-slate-200 space-y-1">
-                        <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300 block">
-                          Doctor Clinical Notes
-                        </span>
-                        <p className="leading-relaxed">
-                          {activeScan?.doctor_notes || selectedCase.doctor_suggestion}
-                        </p>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <form
-                    onSubmit={handleReviewSubmit}
-                    className="p-5 rounded-2xl bg-[#0b1324] border border-teal-500/40 shadow-xl flex flex-col justify-between space-y-4"
-                  >
-                    <div className="space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800/80">
-                        <div className="flex items-center space-x-2">
-                          <Stethoscope className="w-4 h-4 text-teal-400" />
-                          <h3 className="text-sm font-bold text-white">
-                            Clinician Verification &amp; Next-Step Plan ({targetEyeCode})
-                          </h3>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          {submitSuccess && (
-                            <span className="text-xs font-semibold text-emerald-300 flex items-center space-x-1">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>Saved</span>
-                            </span>
-                          )}
-                          {isEditingReview && (
-                            <button
-                              type="button"
-                              onClick={() => setIsEditingReview(false)}
-                              className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-300"
-                            >
-                              Cancel
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {reviewFormError && (
-                        <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 flex items-center space-x-2">
-                          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                          <span>{reviewFormError}</span>
-                        </div>
-                      )}
-
-                      {/* Confirm AI or Override Final Verified ICDR Grade (0 to 4) */}
-                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                        <div className="sm:col-span-6 flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDecisionMode('agree');
-                              setConfirmedGrade(inspectAiGrade);
-                            }}
-                            className={`flex-1 py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center space-x-1.5 transition ${
-                              decisionMode === 'agree'
-                                ? 'bg-emerald-500/20 border-emerald-400 text-white'
-                                : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>Agree (G{inspectAiGrade})</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setDecisionMode('override')}
-                            className={`flex-1 py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center space-x-1.5 transition ${
-                              decisionMode === 'override'
-                                ? 'bg-amber-500/20 border-amber-400 text-white'
-                                : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                            <span>Override</span>
-                          </button>
-                        </div>
-
-                        <div className="sm:col-span-6">
-                          <label
-                            htmlFor="final-verified-grade"
-                            className="block text-[11px] font-medium text-slate-400 mb-1"
-                          >
-                            Final Verified ICDR Grade (0–4)
-                          </label>
-                          <select
-                            id="final-verified-grade"
-                            value={decisionMode === 'override' ? confirmedGrade : inspectAiGrade}
-                            onChange={(e) => {
-                              const g = parseInt(e.target.value, 10);
-                              setDecisionMode(g !== inspectAiGrade ? 'override' : 'agree');
-                              setConfirmedGrade(g);
-                            }}
-                            className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-teal-400"
-                          >
-                            {ICDR_GRADE_OPTIONS.map((opt) => (
-                              <option key={opt.grade} value={opt.grade}>
-                                {opt.label}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-
-                      {/* Preset Recommended Next Step + Follow-Up Date */}
-                      <div className="space-y-2">
-                        <label className="block text-xs font-medium text-slate-300">
-                          Recommended Next Step
-                        </label>
-                        <div className="flex flex-wrap gap-1.5">
-                          {PRESET_CLINICAL_ACTIONS.map((preset) => {
-                            const selected = recommendedAction === preset.label;
-                            return (
-                              <button
-                                key={preset.label}
-                                type="button"
-                                onClick={() => handleSelectPresetAction(preset.label)}
-                                className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition ${
-                                  selected
-                                    ? 'bg-teal-500/20 border-teal-400 text-teal-200 font-semibold'
-                                    : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
-                                }`}
-                              >
-                                {preset.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                          <div>
-                            <label
-                              htmlFor="recommended-action-select"
-                              className="block text-[11px] font-medium text-slate-400 mb-1"
-                            >
-                              Selected Action
-                            </label>
-                            <input
-                              id="recommended-action-select"
-                              type="text"
-                              value={recommendedAction}
-                              onChange={(e) => setRecommendedAction(e.target.value)}
-                              className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-teal-400"
-                            />
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor="next-followup-date"
-                              className="block text-[11px] font-medium text-slate-400 mb-1 flex items-center space-x-1"
-                            >
-                              <Calendar className="w-3 h-3 text-teal-400" />
-                              <span>Next Follow-Up Date</span>
-                            </label>
-                            <input
-                              id="next-followup-date"
-                              type="date"
-                              value={nextFollowupDate}
-                              onChange={(e) => setNextFollowupDate(e.target.value)}
-                              className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-teal-400"
-                            />
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Clinical Notes */}
-                      <div>
-                        <label
-                          htmlFor="doctor-clinical-notes"
-                          className="block text-xs font-medium text-slate-300 mb-1"
-                        >
-                          Clinical Notes <span className="text-rose-400">*</span>
-                        </label>
-                        <textarea
-                          id="doctor-clinical-notes"
-                          rows={3}
-                          required
-                          value={doctorSuggestion}
-                          onChange={(e) => setDoctorSuggestion(e.target.value)}
-                          placeholder="Enter fundus observations, macular edema risk, or treatment instructions..."
-                          className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-teal-400 resize-none"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex justify-end pt-1">
-                      <button
-                        type="submit"
-                        disabled={submittingReview}
-                        className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gradient-to-r from-teal-400 to-emerald-400 hover:from-teal-300 hover:to-emerald-300 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center space-x-2 shadow-lg transition disabled:opacity-50"
-                      >
-                        <Send className="w-4 h-4" />
-                        <span>
-                          {submittingReview ? 'Saving Verification...' : `Verify & Sign Off (${targetEyeCode})`}
-                        </span>
-                      </button>
-                    </div>
-                  </form>
-                )}
-              </div>
+              <a
+                href={`tel:${selectedCase.patient.phone.replace(/[^0-9+]/g, '')}`}
+                className="inline-flex items-center space-x-1 px-3 py-2 rounded-xl bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/35 text-teal-300 text-xs font-semibold transition"
+              >
+                <Phone className="w-3.5 h-3.5" />
+                <span>Call</span>
+              </a>
+              <a
+                href={`https://wa.me/${selectedCase.patient.phone.replace(/[^0-9]/g, '')}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center space-x-1 px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-semibold transition"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>WhatsApp</span>
+              </a>
             </>
           )}
-        </section>
+        </div>
+      </div>
+
+      {/* Full-Width Side-by-Side Retina Viewer Card */}
+      <div className="p-4 sm:p-5 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl space-y-4">
+        {/* Eye Switcher Tabs + Synchronized Zoom / Pan Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            {selectedCase.visit_scans && selectedCase.visit_scans.length > 0 ? (
+              selectedCase.visit_scans.map((scan) => {
+                const isCurrent = (activeScan?.scan_id ?? selectedCase.scan_id) === scan.scan_id;
+                const scanIsRetake =
+                  String(scan.quality_status || (scan.image_quality_ok === false ? 'RETAKE' : 'PASS')).toUpperCase() !==
+                  'PASS';
+                const scanGrade = scan.doctor_override_grade ?? scan.predicted_grade ?? scan.ai_icdr_grade;
+                return (
+                  <button
+                    key={scan.scan_id}
+                    type="button"
+                    onClick={() => handleSelectVisitScan(scan)}
+                    className={`px-4 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center space-x-2.5 transition ${
+                      isCurrent
+                        ? 'bg-teal-500/20 border-teal-400 text-white shadow-md'
+                        : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                    }`}
+                  >
+                    <span>{scan.eye_side === 'OD' ? 'Right Eye (OD)' : 'Left Eye (OS)'}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-bold ${
+                        scanIsRetake
+                          ? 'bg-rose-500/20 text-rose-300'
+                          : scanGrade >= 3
+                          ? 'bg-rose-500/20 text-rose-200'
+                          : 'bg-slate-900 text-sky-300'
+                      }`}
+                    >
+                      {scanIsRetake ? 'Retake' : `Grade ${scanGrade}`}
+                    </span>
+                    {scan.verified_at && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                  </button>
+                );
+              })
+            ) : (
+              <span className="px-3.5 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-semibold text-teal-300">
+                {selectedCase.eye_side}
+              </span>
+            )}
+            {historyLoading && (
+              <span className="text-[11px] text-slate-500 ml-1">Checking visit history...</span>
+            )}
+          </div>
+
+          <div className="flex items-center space-x-2 text-xs">
+            <span className="text-slate-400 text-[11px] hidden sm:inline">Synchronized Viewer:</span>
+            <button
+              type="button"
+              onClick={handleZoomOut}
+              disabled={zoom <= 1}
+              className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 transition"
+              title="Zoom Out (-)"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">-</span>
+            </button>
+            <span className="font-mono text-xs text-teal-300 w-12 text-center font-bold">
+              {zoom.toFixed(1)}x
+            </span>
+            <button
+              type="button"
+              onClick={handleZoomIn}
+              disabled={zoom >= 4}
+              className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 transition"
+              title="Zoom In (+)"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">+</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleResetView}
+              disabled={zoom === 1 && pan.x === 0 && pan.y === 0}
+              className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 hover:text-white disabled:opacity-40 inline-flex items-center space-x-1.5 transition"
+              title="Reset View"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset View</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Retake Required Banner when Quality Gate Failed for Selected Eye */}
+        {inspectIsRetake && (
+          <div className="p-3.5 rounded-xl bg-rose-950/45 border border-rose-500/45 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200">
+            <div className="flex items-center space-x-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>
+                <b>Retake Required ({inspectQualityStatus})</b> for <b>{targetEyeCode}</b>
+                {inspectQualityScore != null ? ` (Quality Score: ${Math.round(inspectQualityScore * 100)}%)` : ''}. Automated DR grading and Grad-CAM were skipped for this eye.
+              </span>
+            </div>
+            <span className="text-[11px] text-rose-300">
+              Switch eye tabs above or re-capture cleanly at Reception Desk.
+            </span>
+          </div>
+        )}
+
+        {/* Generous Unobstructed Side-by-Side Retina Panels */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          {[
+            {
+              title: `Original Fundus Photo (${targetEyeCode})`,
+              url: rawUrl,
+              emptyText: 'Original retinal photograph unavailable',
+              subtitle: 'Native Capture',
+            },
+            {
+              title: `Grad-CAM Lesion Heatmap (${targetEyeCode})`,
+              url: heatmapUrl,
+              emptyText: inspectIsRetake
+                ? `Retake requested (${inspectQualityStatus}) — heatmap skipped`
+                : 'Grad-CAM heatmap unavailable',
+              subtitle: 'Lesion Attention Overlay',
+            },
+          ].map((pane) => (
+            <div key={pane.title} className="space-y-2">
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-300 px-0.5">
+                <span>{pane.title}</span>
+                {zoom > 1 ? (
+                  <span className="text-[11px] text-sky-400">Click &amp; drag to pan both panels</span>
+                ) : (
+                  <span className="text-[11px] text-slate-500">{pane.subtitle}</span>
+                )}
+              </div>
+              <div
+                onMouseDown={handleMouseDown}
+                onMouseMove={handleMouseMove}
+                onMouseUp={handleMouseUp}
+                onMouseLeave={handleMouseUp}
+                className={`relative h-[440px] lg:h-[500px] w-full rounded-xl overflow-hidden bg-slate-950 border border-slate-800/80 flex items-center justify-center select-none ${
+                  zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
+                }`}
+              >
+                {pane.url ? (
+                  <img
+                    src={resolveAssetUrl(pane.url)}
+                    alt={pane.title}
+                    draggable={false}
+                    style={{
+                      transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                      transition: isDragging ? 'none' : 'transform 0.12s ease-out',
+                    }}
+                    className="w-full h-full object-contain pointer-events-none"
+                  />
+                ) : (
+                  <span className="text-xs text-slate-500 px-4 text-center">{pane.emptyText}</span>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Repeat-Patient Visit History Comparison Drawer */}
+        {comparePreviousVisit && previousVisit && (
+          <div className="p-4 rounded-xl bg-sky-950/25 border border-sky-500/40 space-y-3">
+            <div className="flex items-center justify-between gap-2 border-b border-sky-500/20 pb-2">
+              <div className="flex items-center space-x-2 text-xs font-bold text-sky-200">
+                <GitCompare className="w-4 h-4 text-sky-400" />
+                <span>Repeat-Patient Longitudinal Comparison ({targetEyeCode})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setComparePreviousVisit(false)}
+                className="text-[11px] text-slate-300 hover:text-white underline"
+              >
+                Close Comparison
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-300">
+                    Previous Visit ({new Date(previousVisit.visit_date).toLocaleDateString()})
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-sky-300 border border-slate-700">
+                    Verified Grade {previousEyeScan?.verified_grade ?? '-'}
+                  </span>
+                </div>
+                <div className="h-56 rounded-lg overflow-hidden bg-black flex items-center justify-center border border-slate-800">
+                  {previousEyeScan?.original_image_url ? (
+                    <img
+                      src={resolveAssetUrl(previousEyeScan.original_image_url)}
+                      alt="Previous Visit Scan"
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <span className="text-slate-500 text-[11px]">No prior image</span>
+                  )}
+                </div>
+                {previousEyeScan?.doctor_notes && (
+                  <p className="text-[11px] text-slate-300">Notes: {previousEyeScan.doctor_notes}</p>
+                )}
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-teal-500/35 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-teal-200">
+                    Current Visit (
+                    {selectedCase.created_at
+                      ? new Date(selectedCase.created_at).toLocaleDateString()
+                      : 'Today'}
+                    )
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-teal-500/20 text-teal-200 border border-teal-500/40">
+                    Grade {activeScan?.doctor_override_grade ?? inspectAiGrade}
+                  </span>
+                </div>
+                <div className="h-56 rounded-lg overflow-hidden bg-black flex items-center justify-center border border-slate-800">
+                  {rawUrl ? (
+                    <img
+                      src={resolveAssetUrl(rawUrl)}
+                      alt="Current Visit Scan"
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <span className="text-slate-500 text-[11px]">No current image</span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-300">
+                  Conformal Set: [{inspectPredSet.join(', ')}] • Uncertainty:{' '}
+                  {inspectUncertainty.toFixed(3)}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Clean 2-Column Assessment & Verification Grid Below Viewer */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+        {/* LEFT CARD — AI Diagnostic Summary (Read-Only) */}
+        <div className="p-5 sm:p-6 rounded-2xl bg-[#0b1324] border border-slate-800/80 shadow-xl flex flex-col justify-between space-y-5">
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+              <div className="flex items-center space-x-2">
+                <ShieldCheck className="w-4 h-4 text-sky-400" />
+                <h2 className="text-sm sm:text-base font-bold text-white">
+                  AI Diagnostic Summary ({targetEyeCode})
+                </h2>
+                <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-slate-900 text-slate-400 border border-slate-800">
+                  Read-Only
+                </span>
+              </div>
+
+              {inspectIsRetake ? (
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/45">
+                  Retake: {inspectQualityStatus}
+                </span>
+              ) : inspectLowConfidence || inspectPredSet.length > 1 ? (
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/50">
+                  Doctor Review Required
+                </span>
+              ) : (
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
+                  High Confidence
+                </span>
+              )}
+            </div>
+
+            {/* 4 Clean Metric Boxes */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
+                <span className="text-[11px] text-slate-400 block">AI ICDR Grade</span>
+                <span className="font-bold text-lg text-white mt-0.5 block">
+                  {inspectIsRetake ? '—' : `Grade ${inspectAiGrade}`}
+                </span>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
+                <span className="text-[11px] text-slate-400 block">Conformal Set</span>
+                <span className="font-mono font-bold text-lg text-teal-300 mt-0.5 block">
+                  {inspectPredSet.length > 0 ? `[${inspectPredSet.join(', ')}]` : '[]'}
+                </span>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
+                <span className="text-[11px] text-slate-400 block">Uncertainty Score</span>
+                <span className="font-mono font-bold text-lg text-sky-300 mt-0.5 block">
+                  {inspectUncertainty.toFixed(3)}
+                </span>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
+                <span className="text-[11px] text-slate-400 block">Confidence / Status</span>
+                <span className="font-mono font-bold text-base text-emerald-300 mt-0.5 block">
+                  {((eyeRow.model_confidence || 0) * 100).toFixed(1)}%
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  {inspectLowConfidence ? 'Uncertain' : 'High Confidence'}
+                </span>
+              </div>
+            </div>
+
+            {/* Lesion Counts Grid */}
+            <div className="space-y-2">
+              <div className="flex items-center space-x-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                <Microscope className="w-3.5 h-3.5 text-sky-400" />
+                <span>Detected Retinal Lesions</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80">
+                  <span className="text-[11px] text-slate-400 block">Microaneurysms</span>
+                  <b className="text-sm font-mono text-white mt-0.5 block">{maCount}</b>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80">
+                  <span className="text-[11px] text-slate-400 block">Hemorrhages</span>
+                  <b className="text-sm font-mono text-white mt-0.5 block">{hemCount}</b>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80">
+                  <span className="text-[11px] text-slate-400 block">Hard Exudates</span>
+                  <b className="text-sm font-mono text-white mt-0.5 block">{hardExCount}</b>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80">
+                  <span className="text-[11px] text-slate-400 block">Soft Exudates</span>
+                  <b className="text-sm font-mono text-white mt-0.5 block">{softExCount}</b>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Grounded Clinical Impression & Suggested Protocol */}
+          <div className="p-4 rounded-xl bg-slate-950/85 border border-sky-500/20 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                Grounded Clinical Impression
+              </span>
+              {inspectClinicalSummary?.source && (
+                <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-900 text-slate-300 border border-slate-800">
+                  {inspectClinicalSummary.source === 'local_llm' ? 'Local AI' : 'Clinical Protocol'}
+                </span>
+              )}
+            </div>
+            <p className="text-slate-200 leading-relaxed">
+              {inspectClinicalSummary?.clinical_impression ||
+                `Automated screening suggests ICDR Grade ${inspectAiGrade} (${eyeRow.stage_label}).`}
+            </p>
+            <p className="text-[11px] text-teal-300/95 pt-1.5 border-t border-slate-800/80">
+              <b>Suggested Protocol:</b>{' '}
+              {inspectClinicalSummary?.recommended_next_step ||
+                (inspectAiGrade >= 2 || inspectLowConfidence
+                  ? 'Ophthalmologist evaluation recommended.'
+                  : 'Continue routine annual retinal screening.')}
+            </p>
+          </div>
+        </div>
+
+        {/* RIGHT CARD — Clinician Verification & Next-Step Plan */}
+        {isCaseSignedOff(selectedCase, activeScan) && !isEditingReview ? (
+          <div className="p-5 sm:p-6 rounded-2xl bg-emerald-950/25 border border-emerald-500/45 shadow-xl flex flex-col justify-between space-y-5">
+            <div className="space-y-4">
+              {submitSuccess && (
+                <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-400/50 text-xs text-emerald-200 flex items-center space-x-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>
+                    Verification saved to PostgreSQL for <b>{targetEyeCode}</b>.
+                  </span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/20 pb-3">
+                <div className="flex items-center space-x-2 text-sm sm:text-base font-bold text-emerald-300">
+                  <CheckCircle2 className="w-5 h-5" />
+                  <span>
+                    Verified &amp; Signed ({targetEyeCode}) — Final Grade{' '}
+                    {activeScan?.doctor_override_grade ??
+                      selectedCase.doctor_final_grade ??
+                      inspectAiGrade}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDoctorSuggestion(
+                      activeScan?.doctor_notes || selectedCase.doctor_suggestion || ''
+                    );
+                    setRecommendedAction(
+                      activeScan?.recommended_action ||
+                        selectedCase.recommended_action ||
+                        PRESET_CLINICAL_ACTIONS[0].label
+                    );
+                    setNextFollowupDate(
+                      selectedCase.next_followup_date || computeFollowUpIsoDate(6)
+                    );
+                    setIsEditingReview(true);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-emerald-400/35 text-xs font-semibold text-emerald-200 transition"
+                >
+                  Edit Verification
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div className="p-3.5 rounded-xl bg-slate-950/65 border border-emerald-500/20">
+                  <span className="text-slate-400 text-[11px] block">Recommended Next Step</span>
+                  <span className="font-semibold text-teal-200 mt-1 block">
+                    {activeScan?.recommended_action ||
+                      selectedCase.recommended_action ||
+                      'Routine follow-up'}
+                  </span>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-950/65 border border-emerald-500/20">
+                  <span className="text-slate-400 text-[11px] block">Next Follow-Up Date</span>
+                  <span className="font-mono text-white mt-1 block">
+                    {selectedCase.next_followup_date || 'Not set'}
+                  </span>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-950/65 border border-emerald-500/20">
+                  <span className="text-slate-400 text-[11px] block">Verified By</span>
+                  <span className="text-slate-200 mt-1 block">
+                    {selectedCase.reviewed_by_doctor_name || currentUser?.full_name}
+                  </span>
+                </div>
+              </div>
+
+              {(activeScan?.doctor_notes || selectedCase.doctor_suggestion) && (
+                <div className="p-4 rounded-xl bg-slate-950/75 border border-slate-800 text-xs text-slate-200 space-y-1">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300 block">
+                    Clinical Notes
+                  </span>
+                  <p className="leading-relaxed">
+                    {activeScan?.doctor_notes || selectedCase.doctor_suggestion}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Post-Sign-Off Navigation Actions */}
+            <div className="pt-3 border-t border-emerald-500/20 flex flex-wrap items-center justify-between gap-2.5">
+              <button
+                type="button"
+                onClick={handleBackToQueue}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white inline-flex items-center space-x-1.5 transition"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 text-sky-400" />
+                <span>Return to Patient List</span>
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {otherPendingScan && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectVisitScan(otherPendingScan)}
+                    className="px-4 py-2 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/50 text-xs font-semibold text-teal-200 transition"
+                  >
+                    Review {otherPendingScan.eye_side === 'OD' ? 'Right Eye (OD)' : 'Left Eye (OS)'} →
+                  </button>
+                )}
+                {nextPendingVisit && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenPatientDetail(nextPendingVisit)}
+                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-sky-500 to-teal-400 hover:from-sky-400 hover:to-teal-300 text-slate-950 text-xs font-bold inline-flex items-center space-x-1.5 transition"
+                  >
+                    <span>Next Pending Patient</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <form
+            onSubmit={handleReviewSubmit}
+            className="p-5 sm:p-6 rounded-2xl bg-[#0b1324] border border-teal-500/40 shadow-xl flex flex-col justify-between space-y-4"
+          >
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+                <div className="flex items-center space-x-2">
+                  <Stethoscope className="w-4 h-4 text-teal-400" />
+                  <h2 className="text-sm sm:text-base font-bold text-white">
+                    Clinician Verification &amp; Next-Step Plan ({targetEyeCode})
+                  </h2>
+                </div>
+                {isEditingReview && (
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingReview(false)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-300"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+
+              {reviewFormError && (
+                <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 flex items-center space-x-2">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{reviewFormError}</span>
+                </div>
+              )}
+
+              {/* Agree / Override Toggle + Final Verified ICDR Grade (0–4) */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-6 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDecisionMode('agree');
+                      setConfirmedGrade(inspectAiGrade);
+                    }}
+                    className={`flex-1 py-2.5 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center space-x-1.5 transition ${
+                      decisionMode === 'agree'
+                        ? 'bg-emerald-500/20 border-emerald-400 text-white'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Agree (Grade {inspectAiGrade})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setDecisionMode('override')}
+                    className={`flex-1 py-2.5 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center space-x-1.5 transition ${
+                      decisionMode === 'override'
+                        ? 'bg-amber-500/20 border-amber-400 text-white'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Override Grade</span>
+                  </button>
+                </div>
+
+                <div className="sm:col-span-6">
+                  <label
+                    htmlFor="final-verified-grade"
+                    className="block text-[11px] font-medium text-slate-400 mb-1"
+                  >
+                    Final Verified ICDR Grade (0–4)
+                  </label>
+                  <select
+                    id="final-verified-grade"
+                    value={decisionMode === 'override' ? confirmedGrade : inspectAiGrade}
+                    onChange={(e) => {
+                      const g = parseInt(e.target.value, 10);
+                      setDecisionMode(g !== inspectAiGrade ? 'override' : 'agree');
+                      setConfirmedGrade(g);
+                    }}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-teal-400"
+                  >
+                    {ICDR_GRADE_OPTIONS.map((opt) => (
+                      <option key={opt.grade} value={opt.grade}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* One-Click Preset Recommended Next Step Buttons */}
+              <div className="space-y-2.5">
+                <label className="block text-xs font-medium text-slate-300">
+                  Recommended Next Step
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {PRESET_CLINICAL_ACTIONS.map((preset) => {
+                    const selected = recommendedAction === preset.label;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => handleSelectPresetAction(preset.label)}
+                        className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition ${
+                          selected
+                            ? 'bg-teal-500/20 border-teal-400 text-teal-200 font-semibold'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <label
+                      htmlFor="recommended-action-select"
+                      className="block text-[11px] font-medium text-slate-400 mb-1"
+                    >
+                      Selected Action
+                    </label>
+                    <input
+                      id="recommended-action-select"
+                      type="text"
+                      value={recommendedAction}
+                      onChange={(e) => setRecommendedAction(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-teal-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="next-followup-date"
+                      className="block text-[11px] font-medium text-slate-400 mb-1 flex items-center space-x-1"
+                    >
+                      <Calendar className="w-3 h-3 text-teal-400" />
+                      <span>Next Follow-Up Date</span>
+                    </label>
+                    <input
+                      id="next-followup-date"
+                      type="date"
+                      value={nextFollowupDate}
+                      onChange={(e) => setNextFollowupDate(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-teal-400"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Clinical Notes */}
+              <div>
+                <label
+                  htmlFor="doctor-clinical-notes"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
+                  Clinical Notes <span className="text-rose-400">*</span>
+                </label>
+                <textarea
+                  id="doctor-clinical-notes"
+                  rows={3}
+                  required
+                  value={doctorSuggestion}
+                  onChange={(e) => setDoctorSuggestion(e.target.value)}
+                  placeholder="Enter fundus observations, macular edema risk, or treatment instructions..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-teal-400 resize-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="submit"
+                disabled={submittingReview}
+                className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-gradient-to-r from-teal-400 to-emerald-400 hover:from-teal-300 hover:to-emerald-300 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center space-x-2 shadow-lg transition disabled:opacity-50"
+              >
+                <Send className="w-4 h-4" />
+                <span>
+                  {submittingReview ? 'Saving Verification...' : `Verify & Sign Off (${targetEyeCode})`}
+                </span>
+              </button>
+            </div>
+          </form>
+        )}
       </div>
     </div>
   );
