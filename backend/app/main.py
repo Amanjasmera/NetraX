@@ -1,5 +1,13 @@
+import os
 import sys
 from pathlib import Path
+
+# Enforce single-thread BLAS/OpenMP and aggressive glibc heap trimming before heavy imports
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("MALLOC_TRIM_THRESHOLD_", "65536")
 
 # Ensure 'backend' directory is in Python path for direct root imports (Render/Docker compatibility)
 BACKEND_DIR = Path(__file__).resolve().parent.parent

@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { Language, translations } from '../utils/language';
 import { IqaResult } from '../types';
-import { precheckIqa } from '../services/api';
+import { runClientFundusIqa } from '../utils/clientIqa';
 import { ActivePatientState } from './PatientIntake';
 
 interface ImageUploaderProps {
@@ -85,7 +85,7 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
     // Run rapid live IQA pre-check
     setIqaChecking(true);
     try {
-      const res = await precheckIqa(file);
+      const res = await runClientFundusIqa(file);
       setIqaResult(res);
     } catch (e) {
       console.warn('IQA pre-check notice:', e);

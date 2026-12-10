@@ -2,10 +2,20 @@ services:
   - type: web
     name: ai-manthan-ps14
     runtime: python
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision && pip install --no-cache-dir -r requirements.txt
     startCommand: python run_backend.py
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.10
       - key: PYTHONPATH
         value: backend
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
+      - key: NUMEXPR_NUM_THREADS
+        value: "1"
+      - key: MALLOC_TRIM_THRESHOLD_
+        value: "65536"

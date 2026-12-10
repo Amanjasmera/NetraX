@@ -115,12 +115,13 @@ class RealGradCAM:
         if class_idx is None:
             class_idx = int(output.argmax(dim=1).item())
 
-        self.model.zero_grad()
+        self.model.zero_grad(set_to_none=True)
         one_hot = torch.zeros_like(output)
         one_hot[0, class_idx] = 1.0
         output.backward(gradient=one_hot)
 
         if self.gradients is None or self.activations is None:
+            del output, one_hot
             return np.zeros((input_tensor.shape[2], input_tensor.shape[3]), dtype=np.float32)
 
         grads = self.gradients
@@ -133,13 +134,15 @@ class RealGradCAM:
                 acts = acts_sp
                 grads = grads_sp
             else:
+                del output, one_hot, grads, acts
                 return np.full((input_tensor.shape[2], input_tensor.shape[3]), 0.5, dtype=np.float32)
 
         # --- Strategy 1: Standard Grad-CAM ---
         weights = grads.mean(dim=[2, 3], keepdim=True)  # (1, C, 1, 1)
         cam = (weights * acts).sum(dim=1, keepdim=True)
         cam_relu = F.relu(cam)
-        cam_np = cam_relu.squeeze().cpu().numpy()
+        cam_np = cam_relu.squeeze().detach().cpu().numpy()
+        del output, one_hot, weights, cam, cam_relu
 
         if cam_np.max() > 1e-8:
             cam_np = (cam_np - cam_np.min()) / (cam_np.max() - cam_np.min() + 1e-12)
@@ -148,8 +151,9 @@ class RealGradCAM:
         # --- Strategy 2: AbsGrad-CAM (handles all-negative weighted activations) ---
         weights_abs = torch.abs(grads).mean(dim=[2, 3], keepdim=True)
         cam_abs = (weights_abs * acts).sum(dim=1, keepdim=True)
-        cam_abs_np = cam_abs.squeeze().cpu().numpy()
+        cam_abs_np = cam_abs.squeeze().detach().cpu().numpy()
         cam_abs_np = np.abs(cam_abs_np)
+        del weights_abs, cam_abs
 
         if cam_abs_np.max() > 1e-8:
             cam_abs_np = (cam_abs_np - cam_abs_np.min()) / (cam_abs_np.max() - cam_abs_np.min() + 1e-12)
@@ -161,7 +165,8 @@ class RealGradCAM:
             _, _, Vh = torch.linalg.svd(act_2d, full_matrices=False)
             h_feat = acts.shape[2]
             w_feat = acts.shape[3]
-            cam_eigen = Vh[0].view(h_feat, w_feat).cpu().numpy()
+            cam_eigen = Vh[0].view(h_feat, w_feat).detach().cpu().numpy()
+            del Vh
             cam_eigen = np.abs(cam_eigen)
             if cam_eigen.max() > 1e-8:
                 cam_eigen = (cam_eigen - cam_eigen.min()) / (cam_eigen.max() - cam_eigen.min() + 1e-12)
@@ -178,6 +183,12 @@ class RealGradCAM:
         for h in self._hooks:
             h.remove()
         self._hooks.clear()
+        self.activations = None
+        self.gradients = None
+        try:
+            self.model.zero_grad(set_to_none=True)
+        except Exception:
+            pass
 
 
 def generate_gradcam_visuals(
@@ -217,6 +228,7 @@ def generate_gradcam_visuals(
         cam_raw = explainer.generate(tensor, class_idx=class_idx)
     finally:
         explainer.cleanup()
+        del tensor, explainer, img_norm
 
     # 3. Gaussian smoothing for clinical-quality spatial coherence
     cam_smooth = cv2.GaussianBlur(cam_raw, (0, 0), sigmaX=1.5)
@@ -236,6 +248,7 @@ def generate_gradcam_visuals(
     # 7. Weighted composite overlay: 55% fundus + 45% heatmap
     overlay_rgb = cv2.addWeighted(base_rgb, 0.55, heatmap_rgb, 0.45, 0)
 
+    del cam_raw, cam_smooth, cam_resized, cam_u8, heatmap_bgr, base_rgb
     return heatmap_rgb, overlay_rgb
 
 

@@ -1,4 +1,7 @@
+import ctypes
+import gc
 import json
+import threading
 import uuid
 import cv2
 import numpy as np
@@ -30,6 +33,37 @@ from app.core.gradcam import generate_gradcam_visuals
 from app.core.lesion_detector import MicrovasculatureLesionDetector
 from app.core.triage import get_triage_info, get_iqa_rejection_triage
 from app.core.report_generator import PDFReportGenerator
+
+
+_INFERENCE_LOCK = threading.Lock()
+MAX_INPUT_DIMENSION = int(__import__("os").environ.get("MAX_INPUT_IMAGE_DIM", "640"))
+
+
+def resize_max_dimension(img_bgr: np.ndarray, max_dim: int = MAX_INPUT_DIMENSION) -> np.ndarray:
+    """Cap incoming image dimensions to avoid multi-megapixel NumPy spikes on low-RAM hosts."""
+    h, w = img_bgr.shape[:2]
+    longest = max(h, w)
+    if longest <= max_dim or longest == 0:
+        return img_bgr
+    scale = max_dim / float(longest)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    return cv2.resize(img_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+
+def release_inference_memory() -> bool:
+    """Trigger Python garbage collection and trim freed heap arenas on glibc/Linux."""
+    gc.collect()
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        if hasattr(libc, "malloc_trim"):
+            libc.malloc_trim(0)
+            return True
+    except OSError:
+        pass
+    except Exception:
+        pass
+    return False
 
 
 def _normalize_eye_code(eye_side: Optional[str]) -> str:
@@ -109,13 +143,62 @@ class ScreeningService:
         has_hypertension: bool = False,
         prior_eye_treatment: Optional[str] = None,
     ) -> Dict[str, Any]:
+        try:
+            return self._execute_screening_pipeline(
+                db=db,
+                image_bytes=image_bytes,
+                patient_name=patient_name,
+                age=age,
+                gender=gender,
+                eye_side=eye_side,
+                diabetes_history=diabetes_history,
+                symptoms=symptoms,
+                uploaded_by_id=uploaded_by_id,
+                patient_phone=patient_phone,
+                patient_email=patient_email,
+                patient_id=patient_id,
+                visit_id=visit_id,
+                address_or_village=address_or_village,
+                diabetes_years=diabetes_years,
+                blood_sugar=blood_sugar,
+                blood_pressure=blood_pressure,
+                has_hypertension=has_hypertension,
+                prior_eye_treatment=prior_eye_treatment,
+            )
+        finally:
+            release_inference_memory()
+
+    def _execute_screening_pipeline(
+        self,
+        db: Session,
+        image_bytes: bytes,
+        patient_name: str,
+        age: int,
+        gender: str,
+        eye_side: str = "RIGHT",
+        diabetes_history: str = "Type 2 Diabetes",
+        symptoms: Optional[str] = None,
+        uploaded_by_id: Optional[int] = None,
+        patient_phone: Optional[str] = None,
+        patient_email: Optional[str] = None,
+        patient_id: Optional[int] = None,
+        visit_id: Optional[int] = None,
+        address_or_village: Optional[str] = None,
+        diabetes_years: Optional[float] = None,
+        blood_sugar: Optional[str] = None,
+        blood_pressure: Optional[str] = None,
+        has_hypertension: bool = False,
+        prior_eye_treatment: Optional[str] = None,
+    ) -> Dict[str, Any]:
         screening_id = str(uuid.uuid4())
 
-        # 1. Decode image bytes to OpenCV BGR
+        # 1. Decode image bytes to OpenCV BGR and cap dimensions at 640px before heavy ops
         np_arr = np.frombuffer(image_bytes, np.uint8)
         img_bgr = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        del np_arr
         if img_bgr is None:
             raise ValueError("Invalid image file format. Supported: JPG, PNG, TIFF.")
+        img_bgr = resize_max_dimension(img_bgr, max_dim=MAX_INPUT_DIMENSION)
 
         # 2. Save raw image
         raw_filename = f"{screening_id}_raw.jpg"
@@ -278,35 +361,48 @@ class ScreeningService:
             db.refresh(screening)
             return self.get_screening_dict(db, screening_id)
 
-        # 5. IQA Passed: Proceed with Full AI Diagnostic Pipeline
-        # High-res display preprocessing (512x512)
-        display_bgr = RetinalPreprocessor.process_for_display(img_bgr, target_size=(512, 512))
-        cv2.imwrite(str(prep_path), display_bgr)
+        # 5. IQA Passed: Proceed with Full AI Diagnostic Pipeline (serialized to bound peak RAM)
+        display_bgr = None
+        model_rgb_160 = None
+        overlay_bgra = None
+        combined_mask = None
+        heatmap_rgb = None
+        overlay_rgb = None
+        overlay_bgr = None
 
-        # 160x160 RGB preprocessing for trained EfficientNet-B0 model
-        model_rgb_160 = RetinalPreprocessor.process_for_model(img_bgr, target_size=(160, 160))
+        with _INFERENCE_LOCK:
+            # High-res display preprocessing (512x512)
+            display_bgr = RetinalPreprocessor.process_for_display(img_bgr, target_size=(512, 512))
+            cv2.imwrite(str(prep_path), display_bgr)
 
-        # Lesion Segmentation: Detect Suspected Lesion Candidates
-        lesion_data, overlay_bgra, combined_mask = MicrovasculatureLesionDetector.detect_lesions(display_bgr)
-        cv2.imwrite(str(mask_path), overlay_bgra)
+            # 160x160 RGB preprocessing for trained model
+            model_rgb_160 = RetinalPreprocessor.process_for_model(img_bgr, target_size=(160, 160))
+            del img_bgr
 
-        # Deep Learning Classification with Bayesian MC Dropout Uncertainty Estimation
-        prediction_result = self.inference_pipeline.run_inference(model_rgb_160, suspected_lesions=lesion_data)
-        grade = prediction_result["predicted_grade"]
+            # Lesion Segmentation: Detect Suspected Lesion Candidates
+            lesion_data, overlay_bgra, combined_mask = MicrovasculatureLesionDetector.detect_lesions(display_bgr)
+            cv2.imwrite(str(mask_path), overlay_bgra)
+            del overlay_bgra, combined_mask
 
-        # Grad-CAM Explainability on target layer
-        if self.classifier.model is not None and prediction_result["is_verified_checkpoint"]:
-            heatmap_rgb, overlay_rgb = generate_gradcam_visuals(
-                self.classifier.model,
-                model_rgb_160,
-                target_dim=(512, 512),
-                class_idx=grade
-            )
-            overlay_bgr = cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR)
-            cv2.imwrite(str(gradcam_path), overlay_bgr)
-        else:
-            # Fallback overlay
-            cv2.imwrite(str(gradcam_path), display_bgr)
+            # Deep Learning Classification with Bayesian MC Dropout Uncertainty Estimation
+            prediction_result = self.inference_pipeline.run_inference(model_rgb_160, suspected_lesions=lesion_data)
+            grade = prediction_result["predicted_grade"]
+
+            # Grad-CAM Explainability on target layer
+            if self.classifier.model is not None and prediction_result["is_verified_checkpoint"]:
+                heatmap_rgb, overlay_rgb = generate_gradcam_visuals(
+                    self.classifier.model,
+                    model_rgb_160,
+                    target_dim=(512, 512),
+                    class_idx=grade
+                )
+                overlay_bgr = cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR)
+                cv2.imwrite(str(gradcam_path), overlay_bgr)
+            else:
+                # Fallback overlay
+                cv2.imwrite(str(gradcam_path), display_bgr)
+
+            del display_bgr, model_rgb_160, heatmap_rgb, overlay_rgb, overlay_bgr
 
         # Clinical Triage Matrix
         triage = get_triage_info(grade)

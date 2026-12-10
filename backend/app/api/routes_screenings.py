@@ -14,7 +14,12 @@ from app.database import get_db
 from app.config import UPLOAD_DIR, REPORT_DIR
 from app.models import Screening, Patient, DoctorReview, ScreeningDetailResponse, IqaResult, User
 from app.schemas import ScreeningSignOffRequest, ReviewRequestPayload
-from app.services.screening_service import ScreeningService
+from app.services.screening_service import (
+    ScreeningService,
+    resize_max_dimension,
+    release_inference_memory,
+    MAX_INPUT_DIMENSION,
+)
 from app.core.iqa import ImageQualityAssessor
 from app.core.report_generator import PDFReportGenerator
 from app.core.auth import get_optional_current_user, require_doctor
@@ -146,23 +151,32 @@ async def check_image_quality(file: UploadFile = File(...)):
     before committing to full model inference.
     """
     image_bytes = await file.read()
-    np_arr = np.frombuffer(image_bytes, np.uint8)
-    img_bgr = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    np_arr = None
+    img_bgr = None
+    try:
+        np_arr = np.frombuffer(image_bytes, np.uint8)
+        img_bgr = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        del np_arr
+        np_arr = None
 
-    if img_bgr is None:
-        return {
-            "passed": False,
-            "error_codes": ["INVALID_IMAGE"],
-            "blur_score": 0.0,
-            "illumination_score": 0.0,
-            "contrast_score": 0.0,
-            "fov_score": 0.0,
-            "feedback": "Unable to decode file as an image.",
-            "recapture_instructions": "Check file format and re-upload."
-        }
+        if img_bgr is None:
+            return {
+                "passed": False,
+                "error_codes": ["INVALID_IMAGE"],
+                "blur_score": 0.0,
+                "illumination_score": 0.0,
+                "contrast_score": 0.0,
+                "fov_score": 0.0,
+                "feedback": "Unable to decode file as an image.",
+                "recapture_instructions": "Check file format and re-upload."
+            }
 
-    iqa_result = await run_in_threadpool(ImageQualityAssessor.assess_image, img_bgr)
-    return iqa_result
+        img_bgr = resize_max_dimension(img_bgr, max_dim=MAX_INPUT_DIMENSION)
+        iqa_result = await run_in_threadpool(ImageQualityAssessor.assess_image, img_bgr)
+        return iqa_result
+    finally:
+        del np_arr, img_bgr, image_bytes
+        release_inference_memory()
 
 
 @router.get("", summary="List Patient Screening History")

@@ -104,6 +104,7 @@ class RetinalInferencePipeline:
                 temperature=self.classifier.temperature,
                 num_samples=n_samples
             )
+            del img_norm, tensor
 
             elapsed_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
 

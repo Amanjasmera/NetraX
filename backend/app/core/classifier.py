@@ -1,6 +1,8 @@
 import os
+import gc
 import time
 import math
+import threading
 import numpy as np
 import torch
 import torch.nn as nn
@@ -115,14 +117,17 @@ class DiabeticRetinopathyClassifier:
     EfficientNet-B3, RETFound-MAE, or RETFound-DINOv2), temperature scaling, and entropy calculation.
     """
 
-    def __init__(self, weights_path: Optional[str] = None):
+    def __init__(self, weights_path: Optional[str] = None, lazy: bool = True):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model: Optional[DRGrader] = None
+        self._model: Optional[DRGrader] = None
         self.architecture: str = "efficientnet_b0"
         self.backbone_name: str = "efficientnet_b0"
         self.input_size: int = 160
         self.temperature: float = 1.0
-        self.model_status = ModelStatus.MODEL_UNAVAILABLE
+        self._model_status = ModelStatus.MODEL_UNAVAILABLE
+        self._lazy: bool = bool(lazy)
+        self._load_attempted: bool = False
+        self._load_lock = threading.Lock()
 
         backend_root = Path(__file__).resolve().parent.parent.parent
         env_weights = os.environ.get("DR_MODEL_WEIGHTS_PATH", "").strip()
@@ -138,13 +143,50 @@ class DiabeticRetinopathyClassifier:
             self.weights_path = backend_root / "data" / "weights" / "efficientnet_b0_dr.pth"
 
         self.temp_path = backend_root / "data" / "weights" / "efficientnet_b0_temp.pt"
-        
-        self._load_trained_checkpoint()
+
+        if not self._lazy:
+            self.ensure_loaded()
+
+    @property
+    def is_loaded(self) -> bool:
+        """Non-triggering check for whether weights have been loaded into RAM."""
+        return self._load_attempted and self._model is not None
+
+    @property
+    def model(self) -> Optional[DRGrader]:
+        self.ensure_loaded()
+        return self._model
+
+    @model.setter
+    def model(self, value: Optional[DRGrader]) -> None:
+        self._model = value
+        self._load_attempted = True
+
+    @property
+    def model_status(self) -> str:
+        self.ensure_loaded()
+        return self._model_status
+
+    @model_status.setter
+    def model_status(self, value: str) -> None:
+        self._model_status = value
+        self._load_attempted = True
+
+    def ensure_loaded(self) -> None:
+        """Lazily load model checkpoint once on first inference/access."""
+        if self._load_attempted:
+            return
+        with self._load_lock:
+            if not self._load_attempted:
+                self._load_trained_checkpoint()
+                self._load_attempted = True
 
     def _load_trained_checkpoint(self):
+        raw = None
+        state = None
         try:
             if not self.weights_path.exists():
-                self.model_status = ModelStatus.MODEL_UNAVAILABLE
+                self._model_status = ModelStatus.MODEL_UNAVAILABLE
                 return
 
             try:
@@ -177,14 +219,15 @@ class DiabeticRetinopathyClassifier:
             self.architecture = inferred_arch
             self.backbone_name = inferred_timm
             self.input_size = inferred_size
-            self.model = DRGrader(
+            loaded_model = DRGrader(
                 model_name=inferred_timm,
                 dynamic_img_size=("vit" in inferred_timm.lower()),
                 img_size=inferred_size,
             )
-            self.model.load_state_dict(state)
-            self.model.to(self.device)
-            self.model.eval()
+            loaded_model.load_state_dict(state)
+            loaded_model.to(self.device)
+            loaded_model.eval()
+            self._model = loaded_model
 
             if meta_temp is not None:
                 self.temperature = float(meta_temp)
@@ -199,10 +242,14 @@ class DiabeticRetinopathyClassifier:
                 else:
                     self.temperature = 1.0
 
-            self.model_status = ModelStatus.VERIFIED_TRAINED_CHECKPOINT
+            self._model_status = ModelStatus.VERIFIED_TRAINED_CHECKPOINT
         except Exception as e:
             print(f"Model initialization notice: {e}")
-            self.model_status = ModelStatus.MODEL_UNAVAILABLE
+            self._model = None
+            self._model_status = ModelStatus.MODEL_UNAVAILABLE
+        finally:
+            del raw, state
+            gc.collect()
 
     def predict(
         self,
@@ -230,11 +277,13 @@ class DiabeticRetinopathyClassifier:
             # Convert to Tensor (1, 3, H, W)
             tensor = torch.from_numpy(img_norm).permute(2, 0, 1).unsqueeze(0).float().to(self.device)
 
-            with torch.no_grad():
+            with torch.inference_mode():
                 raw_logits = self.model(tensor)
                 # Apply calibrated temperature scaling
                 calibrated_logits = raw_logits / self.temperature
                 probs = torch.softmax(calibrated_logits, dim=1).squeeze().cpu().numpy()
+
+            del img_norm, tensor, raw_logits, calibrated_logits
 
             predicted_grade = int(np.argmax(probs))
             confidence = float(probs[predicted_grade])

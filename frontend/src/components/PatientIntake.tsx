@@ -26,10 +26,10 @@ import {
   searchPatientsByPhone,
   createPatientRecord,
   updatePatientRecord,
-  precheckIqa,
   uploadAndAnalyzeScreening,
   resolveAssetUrl,
 } from '../services/api';
+import { runClientFundusIqa } from '../utils/clientIqa';
 
 export interface ActivePatientState {
   patientId?: number;
@@ -133,6 +133,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
 
   // Submission & AI processing result state
   const [submitting, setSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submittedResults, setSubmittedResults] = useState<ScreeningDetail[] | null>(null);
 
@@ -225,7 +226,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     });
 
     try {
-      const iqaRes = await precheckIqa(file);
+      const iqaRes = await runClientFundusIqa(file);
       setter((prev) => ({
         ...prev,
         checking: false,
@@ -235,7 +236,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
       setter((prev) => ({
         ...prev,
         checking: false,
-        checkError: err?.message || 'Quality check service failed.',
+        checkError: err?.message || 'Quality check failed.',
       }));
     }
   };
@@ -318,7 +319,11 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
       if (odState === 'pass' && odSlot.file) eyesToUpload.push({ side: 'RIGHT', file: odSlot.file });
       if (osState === 'pass' && osSlot.file) eyesToUpload.push({ side: 'LEFT', file: osSlot.file });
 
-      for (const eyeItem of eyesToUpload) {
+      const totalEyes = eyesToUpload.length;
+      for (let idx = 0; idx < totalEyes; idx++) {
+        const eyeItem = eyesToUpload[idx];
+        const eyeLabel = eyeItem.side === 'RIGHT' ? 'Right Eye (OD)' : 'Left Eye (OS)';
+        setSubmitProgress(`Analyzing ${eyeLabel} (${idx + 1}/${totalEyes})...`);
         const fd = new FormData();
         fd.append('file', eyeItem.file);
         fd.append('patient_name', savedPatient.full_name);
@@ -366,6 +371,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     } catch (err: any) {
       setSubmitError(err?.message || 'Failed to register visit and run AI diagnostic screening.');
     } finally {
+      setSubmitProgress(null);
       setSubmitting(false);
     }
   };
@@ -446,7 +452,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
               <Upload className="w-5 h-5" />
             </div>
             <p className="text-xs font-semibold text-white">Drop or select {label} fundus photo</p>
-            <p className="text-[11px] text-slate-400">Instant OpenCV quality check runs automatically</p>
+            <p className="text-[11px] text-slate-400">Instant image quality check runs automatically</p>
           </div>
         ) : (
           <div className="space-y-3">
@@ -825,7 +831,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
                   Submission blocked: retake or clear the flagged image above before submitting.
                 </span>
               ) : isCheckingAnyEye ? (
-                <span className="text-sky-300">Running OpenCV sharpness &amp; exposure checks...</span>
+                <span className="text-sky-300">Running instant sharpness &amp; exposure checks...</span>
               ) : hasAnyPassEye ? (
                 <span className="text-emerald-300 font-medium">
                   Quality gate passed ({odState === 'pass' && osState === 'pass' ? 'OD + OS ready' : odState === 'pass' ? 'OD ready' : 'OS ready'}). Ready for Doctor Cabin queue.
@@ -841,7 +847,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
               className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-teal-400 hover:from-sky-400 hover:to-teal-300 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center space-x-2 shadow-lg transition disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
             >
               {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-              <span>{submitting ? 'Analyzing & Pushing to Queue...' : 'Submit Visit to Doctor Queue'}</span>
+              <span>{submitting ? (submitProgress || 'Analyzing & Pushing to Queue...') : 'Submit Visit to Doctor Queue'}</span>
             </button>
           </div>
         </div>

@@ -124,7 +124,7 @@ class BayesianUncertaintyEstimator:
         # Optimized execution: if architecture has separate backbone and classifier head
         has_backbone_classifier = hasattr(model, "backbone") and hasattr(model, "classifier")
 
-        with torch.no_grad():
+        with torch.inference_mode():
             if has_backbone_classifier:
                 # 1. Feature extraction through backbone in eval mode (deterministic)
                 model.eval()
@@ -139,6 +139,7 @@ class BayesianUncertaintyEstimator:
                 logits = model.classifier(batch_features)  # (n_passes, num_classes)
                 probs = torch.softmax(logits / temperature, dim=1).cpu().numpy()
 
+                del features, batch_features, logits
                 # Restore classifier to eval mode
                 model.classifier.eval()
             else:
@@ -149,7 +150,9 @@ class BayesianUncertaintyEstimator:
                     out = model(tensor)
                     p = torch.softmax(out / temperature, dim=1).squeeze(0).cpu().numpy()
                     sample_probs.append(p)
+                    del out
                 probs = np.stack(sample_probs, axis=0)  # (n_passes, num_classes)
+                del sample_probs
                 model.eval()
 
         return self._compute_uncertainty_metrics(probs, n_passes)
