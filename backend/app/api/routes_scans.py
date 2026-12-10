@@ -123,10 +123,14 @@ def verify_retinal_scan(
 
     screening = db.query(Screening).filter(Screening.retinal_scan_id == scan.id).first()
     if screening:
+        triage_info = get_triage_info(effective_grade)
         target_record_id = screening.record_id or str(screening.id)
         screening.doctor_final_grade = effective_grade
         screening.ai_overridden = was_overridden
         screening.icdr_grade = effective_grade
+        screening.stage_label = triage_info["title_en"]
+        screening.grade_name = triage_info["title_en"]
+        screening.referral_urgency = triage_info["urgency"]
         screening.doctor_suggestion = scan.doctor_notes
         screening.clinician_notes = scan.doctor_notes
         screening.doctor_notes = scan.doctor_notes

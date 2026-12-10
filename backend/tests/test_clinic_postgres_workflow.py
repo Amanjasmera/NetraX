@@ -293,6 +293,8 @@ def test_clinic_patient_visit_od_os_priority_verify_pdf():
         assert v_body["priority_level"] == "high"
         assert v_body["next_followup_date"] == "2026-12-24"
         assert v_body["verified_at"] is not None
+        assert "Severe" in v_body["screening"]["stage_label"]
+        assert v_body["screening"]["referral_urgency"] == "URGENT"
 
         # Verify database row persisted in retinal_scans and visits
         db_check = SessionLocal()

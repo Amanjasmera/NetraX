@@ -35,17 +35,25 @@ router = APIRouter(prefix="/auth", tags=["Authentication & RBAC"])
 def register(req: UserRegisterRequest, db: Session = Depends(get_db)):
     """
     Registers a new user in PostgreSQL / SQLite and assigns their RBAC role:
-    - 'user': Patient / Rural Health Camp Worker (Standard screening intake, history, and simple view)
-    - 'doctor': Clinician / Ophthalmologist (Full clinical report, audit queue, override, and sign-off)
+    - 'user' / 'technician': Clinic Technician / Screening Operator / Health Worker
+    - 'doctor': Ophthalmologist / Clinician (Doctor Review queue, override, verification & PDF sign-off)
+    - 'admin': Clinic Administrator
     """
     raw_role = (req.role or "user").strip()
-    if raw_role.lower() not in ["user", "doctor"]:
+    role_lower = raw_role.lower()
+    if role_lower not in ["user", "technician", "doctor", "admin"]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid role selected. Allowed roles are strictly 'user' or 'doctor'."
+            detail="Invalid role selected. Allowed roles are 'user', 'technician', 'doctor', or 'admin'."
         )
 
-    role_db = "Doctor" if raw_role.lower() == "doctor" else "User"
+    role_map = {
+        "user": "User",
+        "doctor": "Doctor",
+        "technician": "technician",
+        "admin": "admin",
+    }
+    role_db = role_map[role_lower]
     effective_username = req.username.strip() if req.username else req.email.strip().lower().split("@")[0]
     effective_email = req.email.strip().lower()
 
@@ -66,7 +74,7 @@ def register(req: UserRegisterRequest, db: Session = Depends(get_db)):
     new_user = User(
         username=effective_username,
         email=effective_email,
-        hashed_password=hash_password(req.password),
+        password_hash=hash_password(req.password),
         full_name=req.full_name.strip(),
         role=role_db,
         license_id=license_val.strip() if license_val else None,
@@ -222,13 +230,19 @@ def update_user_profile(
 
     # 3. Update Category / Role
     if req.role is not None and req.role.strip():
-        new_role = req.role.strip()
-        if new_role.lower() not in ["user", "doctor"]:
+        new_role = req.role.strip().lower()
+        if new_role not in ["user", "technician", "doctor", "admin"]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid role selected. Allowed roles are strictly 'user' or 'doctor'."
+                detail="Invalid role selected. Allowed roles are 'user', 'technician', 'doctor', or 'admin'."
             )
-        user.role = "Doctor" if new_role.lower() == "doctor" else "User"
+        role_map = {
+            "user": "User",
+            "doctor": "Doctor",
+            "technician": "technician",
+            "admin": "admin",
+        }
+        user.role = role_map[new_role]
 
     # 4. Update Medical License
     license_val = req.license_id or req.license_number
@@ -243,7 +257,7 @@ def update_user_profile(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Current password is incorrect. Please verify your current password to set a new one."
             )
-        user.hashed_password = hash_password(req.new_password.strip())
+        user.password_hash = hash_password(req.new_password.strip())
 
     db.commit()
     db.refresh(user)
