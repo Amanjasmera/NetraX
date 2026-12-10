@@ -1,0 +1,9 @@
+{
+  "q_hat": 0.629354,
+  "alpha": 0.1,
+  "calibration_size": 300,
+  "empirical_coverage": 0.9067,
+  "avg_set_size": 1.05,
+  "model_name": "EfficientNet-B0 (Synthetic Calibration Cohort)",
+  "updated_at": "2026-12-10T15:36:36.861720+00:00"
+}

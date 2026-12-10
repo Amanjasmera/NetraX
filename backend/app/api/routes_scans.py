@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
@@ -9,10 +10,13 @@ from app.core.auth import require_doctor
 from app.core.report_generator import PDFReportGenerator
 from app.core.triage import get_triage_info
 from app.database import get_db
+from app.ml.clinical_llm import parse_stored_clinical_summary
 from app.models import (
     ActiveLearningLog,
     DoctorReview,
     RetinalScan,
+    RetinalScanCreate,
+    RetinalScanResponse,
     ScanVerifyPayload,
     Screening,
     User,
@@ -22,6 +26,95 @@ from app.services.active_learning import DEFAULT_DATASET_VERSION_TAG
 from app.services.screening_service import ScreeningService
 
 router = APIRouter(tags=["Clinic Scans & Visits"])
+
+
+def _to_file_url(path_str: Optional[str]) -> Optional[str]:
+    if not path_str:
+        return None
+    return f"/api/v1/files/{Path(path_str).name}"
+
+
+def _serialize_scan(scan: RetinalScan) -> RetinalScanResponse:
+    return RetinalScanResponse(
+        id=scan.id,
+        visit_id=scan.visit_id,
+        eye_side=scan.eye_side,
+        original_image_path=scan.original_image_path,
+        gradcam_image_path=scan.gradcam_image_path,
+        original_image_url=_to_file_url(scan.original_image_path),
+        gradcam_image_url=_to_file_url(scan.gradcam_image_path),
+        image_quality_ok=bool(scan.image_quality_ok),
+        quality_status=scan.quality_status or ("PASS" if scan.image_quality_ok else "RETAKE_BLUR"),
+        quality_score=float(scan.quality_score) if scan.quality_score is not None else (1.0 if scan.image_quality_ok else 0.0),
+        ai_icdr_grade=scan.ai_icdr_grade,
+        predicted_grade=scan.predicted_grade,
+        prediction_set=list(scan.prediction_set or []),
+        uncertainty_score=float(scan.uncertainty_score or 0.0),
+        is_uncertain=bool(scan.is_uncertain),
+        needs_doctor_review=bool(scan.needs_doctor_review),
+        llm_clinical_summary=scan.llm_clinical_summary,
+        clinical_summary=parse_stored_clinical_summary(scan.llm_clinical_summary),
+        doctor_id=scan.doctor_id,
+        doctor_override_grade=scan.doctor_override_grade,
+        doctor_notes=scan.doctor_notes,
+        recommended_action=scan.recommended_action,
+        verified_at=scan.verified_at,
+        screening_record_id=scan.screening.record_id if scan.screening else None,
+    )
+
+
+@router.post(
+    "/scans",
+    response_model=RetinalScanResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create Retinal Scan Record (IQA, Conformal Prediction Set & AI Summary)",
+)
+def create_retinal_scan(payload: RetinalScanCreate, db: Session = Depends(get_db)):
+    visit = db.query(Visit).filter(Visit.id == payload.visit_id).first()
+    if not visit:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Visit {payload.visit_id} not found.",
+        )
+
+    is_pass = payload.quality_status == "PASS"
+    effective_ai_grade = (
+        payload.ai_icdr_grade
+        if payload.ai_icdr_grade is not None
+        else (payload.predicted_grade if payload.predicted_grade is not None else 0)
+    )
+    scan = RetinalScan(
+        visit_id=payload.visit_id,
+        eye_side=payload.eye_side.strip().upper(),
+        original_image_path=payload.original_image_path.strip(),
+        gradcam_image_path=payload.gradcam_image_path,
+        image_quality_ok=payload.image_quality_ok if payload.image_quality_ok is not None else is_pass,
+        quality_status=payload.quality_status,
+        quality_score=payload.quality_score,
+        ai_icdr_grade=effective_ai_grade,
+        predicted_grade=payload.predicted_grade,
+        prediction_set=payload.prediction_set,
+        uncertainty_score=payload.uncertainty_score,
+        is_uncertain=payload.is_uncertain if payload.is_uncertain is not None else payload.needs_doctor_review,
+        needs_doctor_review=payload.needs_doctor_review,
+        llm_clinical_summary=payload.llm_clinical_summary,
+    )
+    db.add(scan)
+    db.commit()
+    db.refresh(scan)
+    return _serialize_scan(scan)
+
+
+@router.get(
+    "/scans/{scan_id}",
+    response_model=RetinalScanResponse,
+    summary="Retrieve Single Retinal Scan Record",
+)
+def get_retinal_scan(scan_id: int, db: Session = Depends(get_db)):
+    scan = db.query(RetinalScan).filter(RetinalScan.id == scan_id).first()
+    if not scan:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Retinal scan {scan_id} not found.")
+    return _serialize_scan(scan)
 
 
 def _parse_followup_date(raw_val) -> Optional[date]:
@@ -89,6 +182,12 @@ def verify_retinal_scan(
         if payload.recommended_action and payload.recommended_action.strip()
         else get_triage_info(effective_grade)["action_en"]
     )
+    if payload.llm_clinical_summary is not None:
+        scan.llm_clinical_summary = payload.llm_clinical_summary.strip() or scan.llm_clinical_summary
+    if payload.needs_doctor_review is not None:
+        scan.needs_doctor_review = bool(payload.needs_doctor_review)
+    else:
+        scan.needs_doctor_review = (payload.review_status == "PENDING_REVIEW")
     scan.verified_at = now_utc
 
     # 2. Update parent visit row
@@ -207,7 +306,14 @@ def verify_retinal_scan(
         "priority_level": visit.priority_level,
         "next_followup_date": visit.next_followup_date.isoformat() if visit.next_followup_date else None,
         "eye_side": scan.eye_side,
+        "quality_status": scan.quality_status,
+        "quality_score": float(scan.quality_score or 0.0),
         "ai_icdr_grade": scan.ai_icdr_grade,
+        "predicted_grade": scan.predicted_grade,
+        "prediction_set": list(scan.prediction_set or []),
+        "uncertainty_score": float(scan.uncertainty_score or 0.0),
+        "needs_doctor_review": bool(scan.needs_doctor_review),
+        "llm_clinical_summary": scan.llm_clinical_summary,
         "doctor_override_grade": scan.doctor_override_grade,
         "ai_overridden": was_overridden,
         "doctor_notes": scan.doctor_notes,

@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_, and_, not_, desc, case, cast, func, String as SqlString
 
 from app.database import get_db
+from app.ml.clinical_llm import parse_stored_clinical_summary
 from app.models import Screening, Patient, Visit, RetinalScan, DoctorReview, User, ClinicDevice
 from app.core.auth import require_doctor, get_optional_current_user
 from app.schemas import (
@@ -231,9 +232,16 @@ def get_doctor_review_queue(
                     original_image_url=_normalize_file_url(sc.original_image_path),
                     gradcam_image_url=_normalize_file_url(sc.gradcam_image_path),
                     image_quality_ok=bool(sc.image_quality_ok),
+                    quality_status=sc.quality_status or ("PASS" if sc.image_quality_ok else "RETAKE_BLUR"),
+                    quality_score=float(sc.quality_score) if sc.quality_score is not None else (1.0 if sc.image_quality_ok else 0.0),
                     ai_icdr_grade=sc.ai_icdr_grade,
+                    predicted_grade=sc.predicted_grade if sc.predicted_grade is not None else (sc.ai_icdr_grade if sc.image_quality_ok else None),
+                    prediction_set=list(sc.prediction_set) if sc.prediction_set is not None else ([sc.ai_icdr_grade] if sc.image_quality_ok else []),
                     uncertainty_score=sc.uncertainty_score,
                     is_uncertain=bool(sc.is_uncertain),
+                    needs_doctor_review=bool(sc.needs_doctor_review) if sc.needs_doctor_review is not None else bool(sc.is_uncertain),
+                    llm_clinical_summary=sc.llm_clinical_summary,
+                    clinical_summary=parse_stored_clinical_summary(sc.llm_clinical_summary),
                     doctor_id=sc.doctor_id,
                     doctor_override_grade=sc.doctor_override_grade,
                     doctor_notes=sc.doctor_notes,
@@ -254,6 +262,13 @@ def get_doctor_review_queue(
             next_followup_date=visit.next_followup_date.isoformat() if visit and visit.next_followup_date else None,
             recommended_action=scan.recommended_action if scan else (doctor.referral_recommendation if doctor else None),
             is_uncertain=bool(scan.is_uncertain) if scan else bool(s.requires_manual_doctor_review),
+            quality_status=(scan.quality_status if scan and scan.quality_status else ("PASS" if s.iqa_passed else "RETAKE_BLUR")),
+            quality_score=float(scan.quality_score) if scan and scan.quality_score is not None else 1.0,
+            predicted_grade=(scan.predicted_grade if scan else (s.predicted_grade if s.predicted_grade is not None else grade_val)),
+            prediction_set=list(scan.prediction_set) if scan and scan.prediction_set is not None else ([grade_val] if grade_val is not None else []),
+            needs_doctor_review=bool(scan.needs_doctor_review) if scan and scan.needs_doctor_review is not None else bool(s.requires_manual_doctor_review),
+            llm_clinical_summary=scan.llm_clinical_summary if scan else None,
+            clinical_summary=parse_stored_clinical_summary(scan.llm_clinical_summary) if scan else None,
             patient=DoctorQueuePatient(
                 id=p.id if p else None,
                 patient_code=p.patient_code if p else None,

@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, date
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, List, Union, Literal
 from sqlalchemy import (
     Column,
     String,
@@ -14,10 +14,15 @@ from sqlalchemy import (
     JSON,
     event,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship, synonym
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.database import Base
+
+# Use native JSONB on PostgreSQL while preserving SQLite JSON compatibility for local tests
+JSONBCompat = JSON().with_variant(JSONB(), "postgresql")
+QualityStatusLiteral = Literal["PASS", "RETAKE_BLUR", "RETAKE_DARK", "RETAKE_GLARE"]
 
 
 # =====================================================================
@@ -198,11 +203,15 @@ class Visit(Base):
 
 class RetinalScan(Base):
     """
-    4. retinal_scans table (Normalized Eye-Level AI Inference & Doctor Verification):
+    4. retinal_scans table (Normalized Eye-Level AI Inference, Quality, Conformal Uncertainty & Summary):
        id (PK), visit_id (FK -> visits.id), eye_side ('OD'|'OS'),
-       original_image_path, gradcam_image_path, image_quality_ok, ai_icdr_grade (0-4),
-       uncertainty_score, is_uncertain, doctor_id (FK -> users.id, nullable),
-       doctor_override_grade (0-4, nullable), doctor_notes, recommended_action, verified_at.
+       original_image_path, gradcam_image_path, image_quality_ok,
+       quality_status ('PASS'|'RETAKE_BLUR'|'RETAKE_DARK'|'RETAKE_GLARE'), quality_score (0.0-1.0),
+       ai_icdr_grade (0-4), predicted_grade (0-4, nullable on retake),
+       prediction_set (JSONB/JSON array of ints e.g. [2, 3]), uncertainty_score,
+       is_uncertain, needs_doctor_review, llm_clinical_summary,
+       doctor_id (FK -> users.id, nullable), doctor_override_grade (0-4, nullable),
+       doctor_notes, recommended_action, verified_at.
     """
     __tablename__ = "retinal_scans"
 
@@ -212,14 +221,52 @@ class RetinalScan(Base):
     original_image_path = Column(String(500), nullable=False)
     gradcam_image_path = Column(String(500), nullable=True)
     image_quality_ok = Column(Boolean, nullable=False, default=True)
+    quality_status = Column(String(32), nullable=False, default="PASS", index=True)
+    quality_score = Column(Float, nullable=False, default=1.0)
     ai_icdr_grade = Column(Integer, nullable=False, default=0, index=True)
+    predicted_grade = Column(Integer, nullable=True, default=None, index=True)
+    prediction_set = Column(JSONBCompat, nullable=True, default=list)
     uncertainty_score = Column(Float, nullable=False, default=0.0)
     is_uncertain = Column(Boolean, nullable=False, default=False, index=True)
+    needs_doctor_review = Column(Boolean, nullable=False, default=False, index=True)
+    llm_clinical_summary = Column(Text, nullable=True)
     doctor_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     doctor_override_grade = Column(Integer, nullable=True)
     doctor_notes = Column(Text, nullable=True)
     recommended_action = Column(Text, nullable=True)
     verified_at = Column(DateTime(timezone=True), nullable=True)
+
+    def __init__(self, **kwargs):
+        q_status = kwargs.get("quality_status")
+        if q_status is None:
+            q_status = "PASS" if kwargs.get("image_quality_ok", True) else "RETAKE_BLUR"
+            kwargs["quality_status"] = q_status
+
+        if "image_quality_ok" not in kwargs:
+            kwargs["image_quality_ok"] = (q_status == "PASS")
+
+        if "quality_score" not in kwargs:
+            kwargs["quality_score"] = 1.0 if q_status == "PASS" else 0.0
+
+        # Synchronize legacy `ai_icdr_grade` <-> new `predicted_grade` cleanly
+        if "predicted_grade" not in kwargs:
+            if q_status == "PASS" and "ai_icdr_grade" in kwargs and kwargs["ai_icdr_grade"] is not None:
+                kwargs["predicted_grade"] = kwargs["ai_icdr_grade"]
+        elif "ai_icdr_grade" not in kwargs:
+            kwargs["ai_icdr_grade"] = int(kwargs["predicted_grade"]) if kwargs["predicted_grade"] is not None else 0
+
+        if "prediction_set" not in kwargs:
+            pg = kwargs.get("predicted_grade")
+            kwargs["prediction_set"] = [int(pg)] if pg is not None else []
+        elif kwargs["prediction_set"] is None:
+            kwargs["prediction_set"] = []
+
+        if "needs_doctor_review" not in kwargs:
+            kwargs["needs_doctor_review"] = bool(
+                kwargs.get("is_uncertain", False) or (q_status != "PASS")
+            )
+
+        super().__init__(**kwargs)
 
     # Relationships
     visit = relationship("Visit", back_populates="retinal_scans")
@@ -588,12 +635,16 @@ class PatientResponse(BaseModel):
 
 
 class IqaResult(BaseModel):
+    status: str = "PASS"
+    score: float = 1.0
+    reason: str = ""
     passed: bool
     error_codes: List[str] = []
     blur_score: float
     illumination_score: float
     contrast_score: float
     fov_score: float = 0.0
+    glare_pct: float = 0.0
     feedback: str
     recapture_instructions: str
 
@@ -605,7 +656,9 @@ class PredictionResponse(BaseModel):
     class_probabilities: Dict[str, float]
     entropy: float
     uncertainty_score: float = 0.0
+    prediction_set: Optional[List[int]] = None
     requires_manual_doctor_review: bool = False
+    needs_doctor_review: bool = False
     epistemic_uncertainty: float = 0.0
     aleatoric_uncertainty: float = 0.0
     confidence_interval: Optional[Dict[str, Any]] = None
@@ -669,6 +722,52 @@ class BilingualExplanation(BaseModel):
     hi: str
 
 
+def _normalize_prediction_set(value: Any) -> List[int]:
+    """Ensures prediction_set is always returned as a deduplicated sorted list of ICDR grades [0..4]."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("prediction_set must be a list of ICDR grade integers (0-4).")
+    normalized: List[int] = []
+    for item in value:
+        grade = int(item)
+        if grade < 0 or grade > 4:
+            raise ValueError(f"prediction_set grade {grade} must be between 0 and 4.")
+        if grade not in normalized:
+            normalized.append(grade)
+    return normalized
+
+
+class ClinicalSummaryOutput(BaseModel):
+    clinical_impression: str
+    patient_explanation: str
+    recommended_next_step: str
+    source: str = "template_fallback"
+
+
+class RetinalScanCreate(BaseModel):
+    """Request schema for creating a retinal_scans record with IQA, conformal prediction set & AI summary."""
+    visit_id: int
+    eye_side: str = Field("OD", description="'OD' or 'OS'")
+    original_image_path: str
+    gradcam_image_path: Optional[str] = None
+    image_quality_ok: Optional[bool] = None
+    quality_status: QualityStatusLiteral = "PASS"
+    quality_score: float = Field(1.0, ge=0.0, le=1.0)
+    ai_icdr_grade: Optional[int] = Field(None, ge=0, le=4)
+    predicted_grade: Optional[int] = Field(None, ge=0, le=4)
+    prediction_set: List[int] = Field(default_factory=list)
+    uncertainty_score: float = Field(0.0, ge=0.0)
+    is_uncertain: Optional[bool] = None
+    needs_doctor_review: bool = False
+    llm_clinical_summary: Optional[str] = None
+
+    @field_validator("prediction_set", mode="before")
+    @classmethod
+    def validate_prediction_set(cls, v: Any) -> List[int]:
+        return _normalize_prediction_set(v)
+
+
 class RetinalScanSummary(BaseModel):
     id: int
     visit_id: int
@@ -677,10 +776,17 @@ class RetinalScanSummary(BaseModel):
     gradcam_image_path: Optional[str] = None
     original_image_url: Optional[str] = None
     gradcam_image_url: Optional[str] = None
-    image_quality_ok: bool
-    ai_icdr_grade: int
-    uncertainty_score: float
-    is_uncertain: bool
+    image_quality_ok: bool = True
+    quality_status: QualityStatusLiteral = "PASS"
+    quality_score: float = Field(1.0, ge=0.0, le=1.0)
+    ai_icdr_grade: int = 0
+    predicted_grade: Optional[int] = Field(None, ge=0, le=4)
+    prediction_set: List[int] = Field(default_factory=list)
+    uncertainty_score: float = 0.0
+    is_uncertain: bool = False
+    needs_doctor_review: bool = False
+    llm_clinical_summary: Optional[str] = None
+    clinical_summary: Optional[ClinicalSummaryOutput] = None
     doctor_id: Optional[int] = None
     doctor_override_grade: Optional[int] = None
     doctor_notes: Optional[str] = None
@@ -688,8 +794,36 @@ class RetinalScanSummary(BaseModel):
     verified_at: Optional[datetime] = None
     screening_record_id: Optional[str] = None
 
+    @field_validator("quality_status", mode="before")
+    @classmethod
+    def default_quality_status(cls, v: Any) -> str:
+        allowed = {"PASS", "RETAKE_BLUR", "RETAKE_DARK", "RETAKE_GLARE"}
+        if isinstance(v, str) and v in allowed:
+            return v
+        return "PASS"
+
+    @field_validator("quality_score", mode="before")
+    @classmethod
+    def default_quality_score(cls, v: Any) -> float:
+        if v is None:
+            return 1.0
+        return max(0.0, min(1.0, float(v)))
+
+    @field_validator("prediction_set", mode="before")
+    @classmethod
+    def validate_prediction_set(cls, v: Any) -> List[int]:
+        return _normalize_prediction_set(v)
+
+    @field_validator("needs_doctor_review", mode="before")
+    @classmethod
+    def default_needs_doctor_review(cls, v: Any) -> bool:
+        return bool(v) if v is not None else False
+
     class Config:
         from_attributes = True
+
+
+RetinalScanResponse = RetinalScanSummary
 
 
 class VisitResponse(BaseModel):
@@ -714,6 +848,8 @@ class ScanVerifyPayload(BaseModel):
     next_followup_date: Optional[Union[date, str]] = None
     review_status: Optional[str] = None
     doctor_contact_info: Optional[str] = None
+    needs_doctor_review: Optional[bool] = None
+    llm_clinical_summary: Optional[str] = None
 
 
 class ScreeningDetailResponse(BaseModel):
@@ -727,6 +863,13 @@ class ScreeningDetailResponse(BaseModel):
     recommended_action: Optional[str] = None
     doctor_override_grade: Optional[int] = None
     is_uncertain: bool = False
+    quality_status: QualityStatusLiteral = "PASS"
+    quality_score: float = Field(1.0, ge=0.0, le=1.0)
+    predicted_grade: Optional[int] = Field(None, ge=0, le=4)
+    prediction_set: List[int] = Field(default_factory=list)
+    needs_doctor_review: bool = False
+    llm_clinical_summary: Optional[str] = None
+    clinical_summary: Optional[ClinicalSummaryOutput] = None
     eye_side: str
     raw_image_url: str
     preprocessed_image_url: Optional[str] = None

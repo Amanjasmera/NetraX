@@ -42,6 +42,10 @@ services:
       AWS_S3_BUCKET: netra-x
       AWS_REGION: ap-southeast-2
       S3_MODEL_KEY: best_model.pth
+      LOCAL_LLM_URL: ${LOCAL_LLM_URL:-http://host.docker.internal:11434/api/generate}
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-medgemma2:e4b}
+      LOCAL_LLM_ENABLED: ${LOCAL_LLM_ENABLED:-false}
+      LOCAL_LLM_TIMEOUT_SEC: ${LOCAL_LLM_TIMEOUT_SEC:-5.0}
       SECRET_KEY: ${SECRET_KEY:-netra_x_clinical_production_secret_key_2026_super_secure}
       ALGORITHM: HS256
     ports:

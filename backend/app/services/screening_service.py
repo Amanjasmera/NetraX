@@ -1,3 +1,4 @@
+import json
 import uuid
 import cv2
 import numpy as np
@@ -19,6 +20,9 @@ from app.models import (
     ActiveLearningLog,
 )
 from app.core.iqa import ImageQualityAssessor
+from app.ml.clinical_llm import generate_clinical_summary, parse_stored_clinical_summary
+from app.ml.conformal import predict_conformal
+from app.ml.quality_gate import evaluate_quality_gate_detailed
 from app.core.preprocessor import RetinalPreprocessor
 from app.core.classifier import DiabeticRetinopathyClassifier, ModelStatus
 from app.services.inference import RetinalInferencePipeline
@@ -35,17 +39,43 @@ def _normalize_eye_code(eye_side: Optional[str]) -> str:
     return "OD"
 
 
+def _resolve_or_create_visit(
+    db: Session,
+    patient_id: int,
+    visit_id: Optional[int],
+    uploaded_by_id: Optional[int],
+) -> Visit:
+    """Reuses matching patient visit when visit_id is passed, or opens a fresh clinic visit."""
+    visit = None
+    if visit_id is not None:
+        visit = db.query(Visit).filter(Visit.id == int(visit_id), Visit.patient_id == patient_id).first()
+    if visit is None:
+        visit = Visit(
+            patient_id=patient_id,
+            technician_id=uploaded_by_id,
+            priority_level="normal",
+            status="pending_review",
+        )
+        db.add(visit)
+        db.flush()
+    return visit
+
+
 def _compute_visit_priority(scans: list[RetinalScan]) -> str:
     if not scans:
         return "normal"
     effective_grades = [
-        (s.doctor_override_grade if s.doctor_override_grade is not None else s.ai_icdr_grade)
+        (
+            s.doctor_override_grade
+            if s.doctor_override_grade is not None
+            else (s.predicted_grade if s.predicted_grade is not None else s.ai_icdr_grade)
+        )
         for s in scans
     ]
     max_grade = max(effective_grades)
     if max_grade >= 3:
         return "high"
-    if any(bool(s.is_uncertain) for s in scans):
+    if any(bool(s.is_uncertain or s.needs_doctor_review) for s in scans):
         return "uncertain"
     if max_grade == 2:
         return "moderate"
@@ -92,8 +122,11 @@ class ScreeningService:
         raw_path = UPLOAD_DIR / raw_filename
         cv2.imwrite(str(raw_path), img_bgr)
 
-        # 3. Image Quality Assessment (IQA Gate)
-        iqa = ImageQualityAssessor.assess_image(img_bgr)
+        # 3. Strict Pre-Inference Image Quality Gate (Masked Fundus OpenCV + HSV)
+        iqa = evaluate_quality_gate_detailed(img_bgr)
+        quality_status = iqa["status"]
+        quality_score = float(iqa["score"])
+        gate_reason = iqa["reason"]
 
         # 4. Resolve existing clinic Patient or create a new patient record in PostgreSQL
         clean_phone = (patient_phone.strip() or None) if isinstance(patient_phone, str) else None
@@ -151,23 +184,99 @@ class ScreeningService:
         mask_filename = f"{screening_id}_mask.png"
         mask_path = UPLOAD_DIR / mask_filename
 
-        # Image Verification & Report Guard:
-        # If IQA fails (blur, glare, underexposure, low contrast, non-retinal, or invalid format),
-        # strictly do NOT generate or return any screening report or prediction results.
-        # Clean up temporary raw upload, rollback session, and return a clean failure response.
-        if not iqa["passed"]:
-            if raw_path.exists():
-                try:
-                    raw_path.unlink()
-                except Exception:
-                    pass
-            db.rollback()
-            error_codes = ", ".join(iqa.get("error_codes", ["QUALITY_CHECK_FAILED"]))
-            feedback = iqa.get("feedback", "Image verification failed.")
-            recapture = iqa.get("recapture_instructions", "Please recapture retinal photograph.")
-            raise ValueError(
-                f"Image verification failed ({error_codes}): {feedback} {recapture}"
+        eye_code = _normalize_eye_code(eye_side)
+        raw_url = f"/api/v1/files/{raw_filename}"
+        normalized_eye = "Right Eye (OD)" if eye_code == "OD" else "Left Eye (OS)"
+
+        # Strict Image Quality Gate BEFORE running PyTorch DR grading:
+        # When status != "PASS", skip DL inference/Grad-CAM, set predicted_grade=None,
+        # prediction_set=[], needs_doctor_review=False, and persist quality metrics cleanly.
+        if quality_status != "PASS" or not iqa["passed"]:
+            visit = _resolve_or_create_visit(db, patient.id, visit_id, uploaded_by_id)
+
+            retinal_scan = RetinalScan(
+                visit_id=visit.id,
+                eye_side=eye_code,
+                original_image_path=str(raw_path),
+                gradcam_image_path=None,
+                image_quality_ok=False,
+                quality_status=quality_status,
+                quality_score=quality_score,
+                ai_icdr_grade=0,
+                predicted_grade=None,
+                prediction_set=[],
+                uncertainty_score=0.0,
+                is_uncertain=False,
+                needs_doctor_review=False,
+                llm_clinical_summary=None,
+                recommended_action=iqa.get("recapture_instructions") or gate_reason,
             )
+            db.add(retinal_scan)
+            db.flush()
+
+            visit.priority_level = _compute_visit_priority(list(visit.retinal_scans) + [retinal_scan])
+            retake_triage = get_iqa_rejection_triage(
+                error_codes=iqa.get("error_codes", []),
+                feedback=gate_reason,
+                recapture_instructions=iqa.get("recapture_instructions", gate_reason),
+            )
+
+            screening = Screening(
+                record_id=screening_id,
+                patient_id=patient.id,
+                visit_id=visit.id,
+                retinal_scan_id=retinal_scan.id,
+                eye_side=normalized_eye,
+                icdr_grade=0,
+                stage_label=retake_triage["title_en"],
+                model_confidence=0.0,
+                entropy=0.0,
+                epistemic_uncertainty=0.0,
+                aleatoric_uncertainty=0.0,
+                hard_exudates=0,
+                soft_exudates=0,
+                approval_status="IQA_RETAKE_REQUIRED",
+                clinician_notes=None,
+                uploaded_by_id=uploaded_by_id,
+                patient_phone=clean_phone,
+                patient_email=clean_email,
+                review_requested=False,
+                review_status="NOT_REQUESTED",
+                raw_image_url=raw_url,
+                heatmap_image_url=None,
+                raw_image_path=str(raw_path),
+                preprocessed_image_path=None,
+                iqa_passed=False,
+                iqa_error_codes=iqa.get("error_codes", []),
+                blur_score=float(iqa["blur_score"]),
+                illumination_score=float(iqa["illumination_score"]),
+                contrast_score=float(iqa["contrast_score"]),
+                fov_score=float(iqa.get("fov_score", 0.0)),
+                iqa_feedback=gate_reason,
+                recapture_instructions=iqa.get("recapture_instructions", gate_reason),
+                predicted_grade=None,
+                grade_name=retake_triage["title_en"],
+                confidence=0.0,
+                uncertainty_score=0.0,
+                requires_manual_doctor_review=False,
+                referral_urgency="RETAKE",
+                status="IQA_RETAKE_REQUIRED",
+                systemic_risk=retake_triage["systemic_risk"],
+                next_screening_interval=retake_triage["next_interval"],
+            )
+            db.add(screening)
+            db.flush()
+
+            db.add(
+                AuditLog(
+                    screening_id=screening_id,
+                    event_type="IQA_GATE_RETAKE",
+                    details=f"Quality gate blocked DL inference ({quality_status}, score={quality_score:.4f}): {gate_reason}",
+                )
+            )
+            db.commit()
+            db.refresh(screening)
+            return self.get_screening_dict(db, screening_id)
 
         # 5. IQA Passed: Proceed with Full AI Diagnostic Pipeline
         # High-res display preprocessing (512x512)
@@ -202,9 +311,23 @@ class ScreeningService:
         # Clinical Triage Matrix
         triage = get_triage_info(grade)
 
-        # Uncertainty Extraction & Clinical Safety Gating
-        uncertainty_score = float(prediction_result.get("uncertainty_score", prediction_result.get("entropy", 0.0)))
-        requires_manual_doctor_review = bool(prediction_result.get("requires_manual_doctor_review", False))
+        # Split Conformal Uncertainty Quantification & Safety Gate outputs from pipeline
+        uncertainty_score = float(prediction_result["uncertainty_score"])
+        prediction_set = [int(k) for k in prediction_result["prediction_set"]]
+        needs_doctor_review = bool(prediction_result["needs_doctor_review"])
+        requires_manual_doctor_review = bool(
+            prediction_result.get("requires_manual_doctor_review", needs_doctor_review)
+        )
+        # Generate grounded clinical summary strictly from structured vision outputs (never pixels/PII)
+        clinical_summary_obj = generate_clinical_summary(
+            predicted_grade=grade,
+            prediction_set=prediction_set,
+            uncertainty_score=uncertainty_score,
+            needs_doctor_review=needs_doctor_review,
+            eye_side=eye_code,
+            lesion_summary=lesion_data,
+        )
+        llm_clinical_summary = json.dumps(clinical_summary_obj, ensure_ascii=False)
 
         # Enforce clinical validation: if uncertainty exceeds safe threshold (entropy > 0.50),
         # prevent automated diagnosis from being finalized without doctor review.
@@ -217,26 +340,11 @@ class ScreeningService:
             screening_status = "ANALYZED"
 
         # Persist Visit & RetinalScan in normalized PostgreSQL clinic tables
-        eye_code = _normalize_eye_code(eye_side)
-        raw_url = f"/api/v1/files/{raw_filename}"
         prep_url = f"/api/v1/files/{prep_filename}"
         heatmap_url = f"/api/v1/files/{gradcam_filename}"
-        normalized_eye = "Right Eye (OD)" if eye_code == "OD" else "Left Eye (OS)"
         approval_status = "MANUAL_REVIEW_REQUIRED" if requires_manual_doctor_review else "AUTO_APPROVED"
 
-        visit = None
-        if visit_id is not None:
-            visit = db.query(Visit).filter(Visit.id == int(visit_id), Visit.patient_id == patient.id).first()
-
-        if visit is None:
-            visit = Visit(
-                patient_id=patient.id,
-                technician_id=uploaded_by_id,
-                priority_level="normal",
-                status="pending_review",
-            )
-            db.add(visit)
-            db.flush()
+        visit = _resolve_or_create_visit(db, patient.id, visit_id, uploaded_by_id)
 
         retinal_scan = RetinalScan(
             visit_id=visit.id,
@@ -244,9 +352,15 @@ class ScreeningService:
             original_image_path=str(raw_path),
             gradcam_image_path=str(gradcam_path),
             image_quality_ok=True,
+            quality_status=quality_status,
+            quality_score=quality_score,
             ai_icdr_grade=grade,
+            predicted_grade=grade if quality_status == "PASS" else None,
+            prediction_set=prediction_set,
             uncertainty_score=uncertainty_score,
             is_uncertain=requires_manual_doctor_review,
+            needs_doctor_review=needs_doctor_review,
+            llm_clinical_summary=llm_clinical_summary,
         )
         db.add(retinal_scan)
         db.flush()
@@ -420,6 +534,13 @@ class ScreeningService:
             "recommended_action": scan.recommended_action if scan else None,
             "doctor_override_grade": scan.doctor_override_grade if scan else None,
             "is_uncertain": bool(scan.is_uncertain) if scan else bool(screening.requires_manual_doctor_review),
+            "quality_status": scan.quality_status if scan and scan.quality_status else ("PASS" if screening.iqa_passed else "RETAKE_BLUR"),
+            "quality_score": float(scan.quality_score) if scan and scan.quality_score is not None else (1.0 if screening.iqa_passed else 0.0),
+            "predicted_grade": scan.predicted_grade if scan else (screening.predicted_grade if screening.predicted_grade is not None else screening.icdr_grade),
+            "prediction_set": list(scan.prediction_set) if scan and scan.prediction_set is not None else ([screening.icdr_grade] if screening.iqa_passed and screening.icdr_grade is not None else []),
+            "needs_doctor_review": bool(scan.needs_doctor_review) if scan else bool(screening.requires_manual_doctor_review),
+            "llm_clinical_summary": scan.llm_clinical_summary if scan else None,
+            "clinical_summary": parse_stored_clinical_summary(scan.llm_clinical_summary) if scan else None,
             "patient": {
                 "id": p.id,
                 "patient_code": p.patient_code,
@@ -454,6 +575,9 @@ class ScreeningService:
             "preprocessed_image_url": f"/api/v1/files/{Path(screening.preprocessed_image_path).name}" if screening.preprocessed_image_path else None,
             "heatmap_image_url": screening.heatmap_image_url or (f"/api/v1/files/{Path(pred.gradcam_path).name}" if pred and pred.gradcam_path else None),
             "iqa": {
+                "status": scan.quality_status if scan and scan.quality_status else ("PASS" if screening.iqa_passed else "RETAKE_BLUR"),
+                "score": float(scan.quality_score) if scan and scan.quality_score is not None else (1.0 if screening.iqa_passed else 0.0),
+                "reason": screening.iqa_feedback or "",
                 "passed": screening.iqa_passed,
                 "error_codes": screening.iqa_error_codes or [],
                 "blur_score": screening.blur_score,
@@ -470,7 +594,17 @@ class ScreeningService:
                 "class_probabilities": pred.class_probabilities if pred else {},
                 "entropy": pred.entropy if pred else 0.0,
                 "uncertainty_score": round(pred.uncertainty_score, 4) if pred and hasattr(pred, "uncertainty_score") and pred.uncertainty_score is not None else (round(pred.entropy, 4) if pred else 0.0),
+                "prediction_set": (
+                    list(scan.prediction_set)
+                    if scan and scan.prediction_set is not None
+                    else (
+                        predict_conformal(pred.class_probabilities)["prediction_set"]
+                        if pred and pred.class_probabilities
+                        else [int(pred.predicted_grade if pred else 0)]
+                    )
+                ),
                 "requires_manual_doctor_review": bool(pred.requires_manual_doctor_review) if pred and hasattr(pred, "requires_manual_doctor_review") else False,
+                "needs_doctor_review": bool(scan.needs_doctor_review) if scan else bool(pred.requires_manual_doctor_review if pred else False),
                 "epistemic_uncertainty": round(pred.epistemic_uncertainty, 4) if pred and hasattr(pred, "epistemic_uncertainty") and pred.epistemic_uncertainty is not None else 0.0,
                 "aleatoric_uncertainty": round(pred.aleatoric_uncertainty, 4) if pred and hasattr(pred, "aleatoric_uncertainty") and pred.aleatoric_uncertainty is not None else 0.0,
                 "confidence_interval": pred.confidence_interval if pred else None,

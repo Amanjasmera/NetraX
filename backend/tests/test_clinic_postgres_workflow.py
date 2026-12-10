@@ -295,6 +295,11 @@ def test_clinic_patient_visit_od_os_priority_verify_pdf():
         assert v_body["verified_at"] is not None
         assert "Severe" in v_body["screening"]["stage_label"]
         assert v_body["screening"]["referral_urgency"] == "URGENT"
+        assert v_body["quality_status"] == "PASS"
+        assert 0.0 <= v_body["quality_score"] <= 1.0
+        assert v_body["needs_doctor_review"] is False
+        assert isinstance(v_body["prediction_set"], list)
+        assert v_body["llm_clinical_summary"]
 
         # Verify database row persisted in retinal_scans and visits
         db_check = SessionLocal()
@@ -304,6 +309,11 @@ def test_clinic_patient_visit_od_os_priority_verify_pdf():
             assert saved_scan.doctor_override_grade == 3
             assert saved_scan.doctor_notes == "Confirmed severe NPDR with venous beading. Refer within 72h."
             assert saved_scan.verified_at is not None
+            assert saved_scan.quality_status == "PASS"
+            assert 0.0 <= saved_scan.quality_score <= 1.0
+            assert saved_scan.predicted_grade is not None
+            assert isinstance(saved_scan.prediction_set, list) and len(saved_scan.prediction_set) >= 1
+            assert saved_scan.llm_clinical_summary is not None
             assert saved_visit.status == "verified"
             assert saved_visit.next_followup_date == date(2026, 12, 24)
         finally:
@@ -315,4 +325,199 @@ def test_clinic_patient_visit_od_os_priority_verify_pdf():
         assert "application/pdf" in pdf_res.headers.get("content-type", "")
         assert pdf_res.content[:4] == b"%PDF"
         assert len(pdf_res.content) > 1000
+
+
+def test_retinal_scan_quality_conformal_summary_schemas_and_migration(tmp_path):
+    """
+    Verifies:
+    1. POST/GET /api/scans supports PASS conformal prediction_set [2, 3], RETAKE_* with nullable predicted_grade,
+       and validates bounds with HTTP 422.
+    2. Backward-compatible defaults for legacy RetinalScan ORM instantiation.
+    3. Safe idempotent SQL migration upgrading a pre-migration retinal_scans schema without data loss.
+    """
+    from sqlalchemy import create_engine, inspect, text
+    from app.core.migrations import apply_retinal_scans_migration
+
+    init_db()
+    with TestClient(app) as client:
+        pat_res = client.post(
+            "/api/patients",
+            json={"full_name": "Conformal Migration Patient", "age": 50, "gender": "Male"},
+        )
+        assert pat_res.status_code == 201
+        pat_id = pat_res.json()["id"]
+
+        db = SessionLocal()
+        try:
+            visit = Visit(patient_id=pat_id, priority_level="normal", status="pending_review")
+            db.add(visit)
+            db.commit()
+            db.refresh(visit)
+            visit_id = visit.id
+
+            # Backward-compatible legacy ORM instantiation without new columns
+            legacy_scan = RetinalScan(
+                visit_id=visit_id,
+                eye_side="OD",
+                original_image_path="uploads/legacy_od.jpg",
+                image_quality_ok=True,
+                ai_icdr_grade=2,
+                uncertainty_score=0.18,
+                is_uncertain=False,
+            )
+            db.add(legacy_scan)
+            db.commit()
+            db.refresh(legacy_scan)
+            assert legacy_scan.quality_status == "PASS"
+            assert legacy_scan.quality_score == 1.0
+            assert legacy_scan.predicted_grade == 2
+            assert legacy_scan.prediction_set == [2]
+            assert legacy_scan.needs_doctor_review is False
+            assert legacy_scan.llm_clinical_summary is None
+        finally:
+            db.close()
+
+        # Conformal uncertainty PASS scan with prediction_set=[2, 3]
+        pass_scan = client.post(
+            "/api/scans",
+            json={
+                "visit_id": visit_id,
+                "eye_side": "OS",
+                "original_image_path": "uploads/conformal_os.jpg",
+                "quality_status": "PASS",
+                "quality_score": 0.91,
+                "predicted_grade": 2,
+                "prediction_set": [2, 3],
+                "uncertainty_score": 0.64,
+                "needs_doctor_review": True,
+                "llm_clinical_summary": "Borderline Moderate/Severe NPDR; specialist OCT recommended.",
+            },
+        )
+        assert pass_scan.status_code == 201, pass_scan.text
+        p_body = pass_scan.json()
+        assert p_body["quality_status"] == "PASS"
+        assert p_body["quality_score"] == 0.91
+        assert p_body["predicted_grade"] == 2
+        assert p_body["prediction_set"] == [2, 3]
+        assert p_body["needs_doctor_review"] is True
+        assert "Borderline Moderate/Severe NPDR" in p_body["llm_clinical_summary"]
+
+        # Retake scan with nullable predicted_grade
+        retake_scan = client.post(
+            "/api/scans",
+            json={
+                "visit_id": visit_id,
+                "eye_side": "OD",
+                "original_image_path": "uploads/blur_od.jpg",
+                "quality_status": "RETAKE_BLUR",
+                "quality_score": 0.22,
+                "predicted_grade": None,
+                "prediction_set": [],
+                "uncertainty_score": 0.0,
+                "needs_doctor_review": True,
+                "llm_clinical_summary": "Motion blur detected; retake fundus image.",
+            },
+        )
+        assert retake_scan.status_code == 201, retake_scan.text
+        r_body = retake_scan.json()
+        assert r_body["quality_status"] == "RETAKE_BLUR"
+        assert r_body["predicted_grade"] is None
+        assert r_body["prediction_set"] == []
+        assert r_body["image_quality_ok"] is False
+
+        fetched = client.get(f"/api/scans/{p_body['id']}")
+        assert fetched.status_code == 200
+        assert fetched.json()["prediction_set"] == [2, 3]
+
+        # Reject invalid payloads cleanly via Pydantic validation
+        bad_status = client.post(
+            "/api/scans",
+            json={
+                "visit_id": visit_id,
+                "original_image_path": "uploads/bad.jpg",
+                "quality_status": "INVALID_STATUS",
+                "quality_score": 0.8,
+            },
+        )
+        assert bad_status.status_code == 422
+
+        bad_score = client.post(
+            "/api/scans",
+            json={
+                "visit_id": visit_id,
+                "original_image_path": "uploads/bad2.jpg",
+                "quality_status": "RETAKE_GLARE",
+                "quality_score": 1.5,
+            },
+        )
+        assert bad_score.status_code == 422
+
+        bad_set = client.post(
+            "/api/scans",
+            json={
+                "visit_id": visit_id,
+                "original_image_path": "uploads/bad3.jpg",
+                "quality_status": "PASS",
+                "quality_score": 0.9,
+                "prediction_set": [2, 9],
+            },
+        )
+        assert bad_set.status_code == 422
+
+    # Verify idempotent SQLite migration against an old pre-migration retinal_scans table
+    legacy_db_path = tmp_path / "legacy_pre_migration.db"
+    legacy_engine = create_engine(f"sqlite:///{legacy_db_path}", connect_args={"check_same_thread": False})
+    with legacy_engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE retinal_scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                visit_id INTEGER NOT NULL,
+                eye_side VARCHAR(10) NOT NULL DEFAULT 'OD',
+                original_image_path VARCHAR(500) NOT NULL,
+                gradcam_image_path VARCHAR(500),
+                image_quality_ok BOOLEAN NOT NULL DEFAULT 1,
+                ai_icdr_grade INTEGER NOT NULL DEFAULT 0,
+                uncertainty_score FLOAT NOT NULL DEFAULT 0.0,
+                is_uncertain BOOLEAN NOT NULL DEFAULT 0,
+                doctor_id INTEGER,
+                doctor_override_grade INTEGER,
+                doctor_notes TEXT,
+                recommended_action TEXT,
+                verified_at TIMESTAMP
+            )
+        """))
+        conn.execute(text("""
+            INSERT INTO retinal_scans (visit_id, eye_side, original_image_path, image_quality_ok, ai_icdr_grade, uncertainty_score, is_uncertain)
+            VALUES (1, 'OD', 'uploads/old_scan.jpg', 1, 3, 0.72, 1)
+        """))
+
+    status_1 = apply_retinal_scans_migration(target_engine=legacy_engine)
+    status_2 = apply_retinal_scans_migration(target_engine=legacy_engine)
+    assert status_1.startswith("applied_sqlite:")
+    assert status_2.startswith("applied_sqlite:")
+
+    insp = inspect(legacy_engine)
+    cols = {c["name"] for c in insp.get_columns("retinal_scans")}
+    for expected in (
+        "quality_status",
+        "quality_score",
+        "predicted_grade",
+        "prediction_set",
+        "uncertainty_score",
+        "needs_doctor_review",
+        "llm_clinical_summary",
+    ):
+        assert expected in cols, f"Missing migrated column: {expected}"
+
+    with legacy_engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT quality_status, quality_score, predicted_grade, prediction_set, needs_doctor_review FROM retinal_scans WHERE id = 1"
+        )).fetchone()
+        assert row[0] == "PASS"
+        assert row[1] == 1.0
+        assert row[2] == 3
+        assert row[3] == "[3]"
+        assert row[4] in (1, True)
+    legacy_engine.dispose()
+
 

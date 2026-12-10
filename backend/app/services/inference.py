@@ -20,6 +20,7 @@ from app.core.uncertainty import (
     DEFAULT_SAFE_ENTROPY_THRESHOLD,
     DEFAULT_MC_SAMPLES,
 )
+from app.ml.conformal import SplitConformalPredictor
 
 
 class RetinalInferencePipeline:
@@ -30,13 +31,15 @@ class RetinalInferencePipeline:
     2. PyTorch EfficientNet-B0 inference with Platt temperature calibration
     3. Bayesian Monte Carlo Dropout (MC Dropout) sampling for epistemic uncertainty estimation
     4. Information-theoretic uncertainty decomposition (Predictive Entropy, Aleatoric, Epistemic BALD)
-    5. Autonomous Safety Gate: Flags `requires_manual_doctor_review = True` if uncertainty_score > safe_threshold
+    5. Split Conformal Prediction for coverage-guaranteed prediction_set, normalized entropy uncertainty_score,
+       and autonomous doctor review flagging (`needs_doctor_review` / `requires_manual_doctor_review`)
     """
 
     def __init__(
         self,
         classifier: Optional[DiabeticRetinopathyClassifier] = None,
         uncertainty_estimator: Optional[BayesianUncertaintyEstimator] = None,
+        conformal_predictor: Optional[SplitConformalPredictor] = None,
         entropy_threshold: float = DEFAULT_SAFE_ENTROPY_THRESHOLD,
         num_mc_samples: int = DEFAULT_MC_SAMPLES
     ):
@@ -45,6 +48,7 @@ class RetinalInferencePipeline:
             entropy_threshold=entropy_threshold,
             num_samples=num_mc_samples
         )
+        self.conformal_predictor = conformal_predictor or SplitConformalPredictor()
         self.entropy_threshold = float(entropy_threshold)
         self.num_mc_samples = int(num_mc_samples)
 
@@ -96,16 +100,26 @@ class RetinalInferencePipeline:
             elapsed_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
 
             res_dict = uncertainty_result.to_dict()
+            conformal_res = self.conformal_predictor.predict(res_dict["class_probabilities"])
             res_dict.update({
+                "prediction_set": conformal_res.prediction_set,
+                "uncertainty_score": conformal_res.uncertainty_score,
+                "normalized_entropy": conformal_res.uncertainty_score,
+                "needs_doctor_review": conformal_res.needs_doctor_review,
+                "requires_manual_doctor_review": bool(conformal_res.needs_doctor_review),
+                "conformal_q_hat": conformal_res.q_hat,
+                "conformal_alpha": conformal_res.alpha,
                 "uncertainty_note": (
-                    f"Bayesian MC Dropout ({n_samples} stochastic forward passes) with temperature calibration. "
-                    f"Epistemic (model) uncertainty: {uncertainty_result.epistemic_uncertainty:.4f}, "
-                    f"Aleatoric (data) uncertainty: {uncertainty_result.aleatoric_uncertainty:.4f}."
+                    f"Split Conformal Prediction (alpha={conformal_res.alpha}, q_hat={conformal_res.q_hat}) "
+                    f"over Bayesian MC Dropout ({n_samples} passes). Prediction set: {conformal_res.prediction_set}; "
+                    f"normalized entropy: {conformal_res.uncertainty_score:.4f}; "
+                    f"Epistemic={uncertainty_result.epistemic_uncertainty:.4f}, "
+                    f"Aleatoric={uncertainty_result.aleatoric_uncertainty:.4f}."
                 ),
                 "inference_time_ms": elapsed_ms,
                 "temperature": round(self.classifier.temperature, 4),
                 "model_status": self.classifier.model_status,
-                "model_provenance": "EfficientNet-B0 (APTOS 2019 Trained Checkpoint + OATML BDL MC Dropout)",
+                "model_provenance": "EfficientNet-B0 (APTOS 2019 Trained Checkpoint + OATML BDL MC Dropout + Split Conformal)",
                 "is_verified_checkpoint": True,
                 "device_used": str(self.classifier.device),
             })
@@ -125,8 +139,16 @@ class RetinalInferencePipeline:
             )
 
             res_dict = uncertainty_result.to_dict()
+            conformal_res = self.conformal_predictor.predict(res_dict["class_probabilities"])
             res_dict.update({
-                "uncertainty_note": "Rule-based baseline with heuristic uncertainty estimation.",
+                "prediction_set": conformal_res.prediction_set,
+                "uncertainty_score": conformal_res.uncertainty_score,
+                "normalized_entropy": conformal_res.uncertainty_score,
+                "needs_doctor_review": conformal_res.needs_doctor_review,
+                "requires_manual_doctor_review": bool(conformal_res.needs_doctor_review),
+                "conformal_q_hat": conformal_res.q_hat,
+                "conformal_alpha": conformal_res.alpha,
+                "uncertainty_note": "Split conformal uncertainty over morphological baseline.",
                 "inference_time_ms": elapsed_ms,
                 "temperature": 1.0,
                 "model_status": self.classifier.model_status,

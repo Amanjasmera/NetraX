@@ -102,9 +102,16 @@ class DoctorQueueScanItem(BaseModel):
     original_image_url: Optional[str] = None
     gradcam_image_url: Optional[str] = None
     image_quality_ok: bool = True
+    quality_status: str = "PASS"
+    quality_score: float = Field(1.0, ge=0.0, le=1.0)
     ai_icdr_grade: int = 0
+    predicted_grade: Optional[int] = Field(None, ge=0, le=4)
+    prediction_set: List[int] = Field(default_factory=list)
     uncertainty_score: float = 0.0
     is_uncertain: bool = False
+    needs_doctor_review: bool = False
+    llm_clinical_summary: Optional[str] = None
+    clinical_summary: Optional[Dict[str, str]] = None
     doctor_id: Optional[int] = None
     doctor_override_grade: Optional[int] = None
     doctor_notes: Optional[str] = None
@@ -122,6 +129,13 @@ class DoctorQueueItem(BaseModel):
     next_followup_date: Optional[str] = None
     recommended_action: Optional[str] = None
     is_uncertain: bool = False
+    quality_status: str = "PASS"
+    quality_score: float = Field(1.0, ge=0.0, le=1.0)
+    predicted_grade: Optional[int] = Field(None, ge=0, le=4)
+    prediction_set: List[int] = Field(default_factory=list)
+    needs_doctor_review: bool = False
+    llm_clinical_summary: Optional[str] = None
+    clinical_summary: Optional[Dict[str, str]] = None
     patient: DoctorQueuePatient
     patient_name: str
     age: Optional[int] = None

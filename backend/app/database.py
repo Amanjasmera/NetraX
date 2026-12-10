@@ -338,6 +338,12 @@ def init_db():
     Base.metadata.create_all(bind=engine)
 
     try:
+        from app.core.migrations import run_all_migrations
+        run_all_migrations(target_engine=engine)
+    except Exception as e:
+        logger.warning("RetinalScan migration check notice: %s", e)
+
+    try:
         if engine.dialect.name == "sqlite":
             _ensure_sqlite_columns_and_views()
         elif engine.dialect.name == "postgresql":

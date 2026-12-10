@@ -496,7 +496,11 @@ class PDFReportGenerator:
                 Paragraph("<b>Uncertainty / Notes</b>", bold_style),
             ]]
             for sc in visit_scans_rows:
-                ai_lbl = f"Grade {sc.ai_icdr_grade} ({get_triage_info(sc.ai_icdr_grade)['grade_code']})"
+                ai_lbl = (
+                    f"Retake Required ({sc.quality_status})"
+                    if getattr(sc, "quality_status", "PASS") != "PASS" or getattr(sc, "predicted_grade", sc.ai_icdr_grade) is None
+                    else f"Grade {sc.ai_icdr_grade} ({get_triage_info(sc.ai_icdr_grade)['grade_code']})"
+                )
                 ver_lbl = (
                     f"Grade {sc.doctor_override_grade} {'(Overridden)' if sc.doctor_override_grade != sc.ai_icdr_grade else '(Confirmed)'}"
                     if sc.doctor_override_grade is not None
