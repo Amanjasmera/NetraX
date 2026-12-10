@@ -72,9 +72,21 @@ class RealGradCAM:
         if self.gradients is None or self.activations is None:
             return np.zeros((input_tensor.shape[2], input_tensor.shape[3]), dtype=np.float32)
 
+        grads = self.gradients
+        acts = self.activations
+        # Handle ViT sequence tokens (B, 1 + H_p * W_p, C) -> (B, C, H_p, W_p)
+        if acts.ndim == 3 and grads.ndim == 3:
+            patch_count = acts.shape[1] - 1
+            side = int(round(patch_count ** 0.5))
+            if side * side == patch_count and side > 0:
+                acts = acts[:, 1:, :].transpose(1, 2).reshape(acts.shape[0], acts.shape[2], side, side)
+                grads = grads[:, 1:, :].transpose(1, 2).reshape(grads.shape[0], grads.shape[2], side, side)
+            else:
+                return np.full((input_tensor.shape[2], input_tensor.shape[3]), 0.5, dtype=np.float32)
+
         # --- Strategy 1: Standard Grad-CAM ---
-        weights = self.gradients.mean(dim=[2, 3], keepdim=True)  # (1, C, 1, 1)
-        cam = (weights * self.activations).sum(dim=1, keepdim=True)
+        weights = grads.mean(dim=[2, 3], keepdim=True)  # (1, C, 1, 1)
+        cam = (weights * acts).sum(dim=1, keepdim=True)
         cam_relu = F.relu(cam)
         cam_np = cam_relu.squeeze().cpu().numpy()
 
@@ -83,8 +95,8 @@ class RealGradCAM:
             return cam_np
 
         # --- Strategy 2: AbsGrad-CAM (handles all-negative weighted activations) ---
-        weights_abs = torch.abs(self.gradients).mean(dim=[2, 3], keepdim=True)
-        cam_abs = (weights_abs * self.activations).sum(dim=1, keepdim=True)
+        weights_abs = torch.abs(grads).mean(dim=[2, 3], keepdim=True)
+        cam_abs = (weights_abs * acts).sum(dim=1, keepdim=True)
         cam_abs_np = cam_abs.squeeze().cpu().numpy()
         cam_abs_np = np.abs(cam_abs_np)
 
@@ -93,11 +105,11 @@ class RealGradCAM:
             return cam_abs_np
 
         # --- Strategy 3: EigenCAM (gradient-free, SVD on activation maps) ---
-        act_2d = self.activations.squeeze(0).view(self.activations.shape[1], -1)  # (C, H*W)
+        act_2d = acts.squeeze(0).view(acts.shape[1], -1)  # (C, H*W)
         try:
             _, _, Vh = torch.linalg.svd(act_2d, full_matrices=False)
-            h_feat = self.activations.shape[2]
-            w_feat = self.activations.shape[3]
+            h_feat = acts.shape[2]
+            w_feat = acts.shape[3]
             cam_eigen = Vh[0].view(h_feat, w_feat).cpu().numpy()
             cam_eigen = np.abs(cam_eigen)
             if cam_eigen.max() > 1e-8:
@@ -107,8 +119,8 @@ class RealGradCAM:
             pass
 
         # Final fallback: uniform medium activation
-        h_feat = self.activations.shape[2]
-        w_feat = self.activations.shape[3]
+        h_feat = acts.shape[2]
+        w_feat = acts.shape[3]
         return np.full((h_feat, w_feat), 0.5, dtype=np.float32)
 
     def cleanup(self):
@@ -132,8 +144,13 @@ def generate_gradcam_visuals(
     Applies Gaussian smoothing to the raw CAM for clinical-quality visualization.
     Uses three-tier fallback: Grad-CAM → AbsGrad-CAM → EigenCAM.
     """
+    img_in = image_rgb_160
+    is_vit = hasattr(model, "backbone") and hasattr(model.backbone, "patch_embed")
+    if is_vit and (img_in.shape[0] != 224 or img_in.shape[1] != 224):
+        img_in = cv2.resize(img_in, (224, 224), interpolation=cv2.INTER_LINEAR)
+
     # 1. ImageNet normalize
-    img_norm = image_rgb_160.astype(np.float32) / 255.0
+    img_norm = img_in.astype(np.float32) / 255.0
     mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
     std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
     img_norm = (img_norm - mean) / std
@@ -141,7 +158,7 @@ def generate_gradcam_visuals(
     device = next(model.parameters()).device
     tensor = torch.from_numpy(img_norm).permute(2, 0, 1).unsqueeze(0).float().to(device)
 
-    # 2. Target layer: last block of EfficientNet-B0 backbone
+    # 2. Target layer: last block of backbone (CNN or ViT)
     target_layer = model.backbone.blocks[-1]
     explainer = RealGradCAM(model, target_layer)
 

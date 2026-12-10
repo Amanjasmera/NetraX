@@ -16,19 +16,23 @@ class ModelStatus:
 
 class DRGrader(nn.Module):
     """
-    Exact architecture matching the upstream repository's trained checkpoint:
-    Backbone: timm efficientnet_b0 (num_classes=0, global_pool='avg')
-    Head: Dropout(0.3) -> Linear(num_features, 256) -> ReLU() -> Dropout(0.15) -> Linear(256, 5)
+    Unified DR Grader architecture matching NETRA X checkpoints:
+    - EfficientNet-B0 (1280-d), EfficientNet-B3 (1536-d), or RETFound ViT-Large (1024-d)
+    - Head: Dropout(dropout) -> Linear(feature_dim, 256) -> ReLU() -> Dropout(dropout/2) -> Linear(256, 5)
     """
-    def __init__(self, model_name: str = "efficientnet_b0", dropout: float = 0.3):
+    def __init__(self, model_name: str = "efficientnet_b0", dropout: float = 0.3, dynamic_img_size: bool = False):
         super().__init__()
         import timm
-        self.backbone = timm.create_model(
-            model_name,
-            pretrained=False,
-            num_classes=0,
-            global_pool="avg"
-        )
+        create_kwargs: Dict[str, Any] = {
+            "pretrained": False,
+            "num_classes": 0,
+            "global_pool": "avg",
+        }
+        if dynamic_img_size and "vit" in model_name.lower():
+            create_kwargs["dynamic_img_size"] = True
+
+        self.model_name = model_name
+        self.backbone = timm.create_model(model_name, **create_kwargs)
         feature_dim = self.backbone.num_features
 
         self.classifier = nn.Sequential(
@@ -44,41 +48,112 @@ class DRGrader(nn.Module):
         return self.classifier(features)
 
 
+def _infer_backbone_from_state(state: Dict[str, Any], hint: Optional[str] = None) -> Tuple[str, int]:
+    """Infers timm backbone name and expected input size from checkpoint metadata or weight shapes."""
+    if hint:
+        h = str(hint).lower()
+        if "retfound" in h or "vit_large" in h:
+            return "vit_large_patch16_224", 224
+        if "efficientnet_b3" in h:
+            return "efficientnet_b3", 224
+        if "efficientnet_b0" in h:
+            return "efficientnet_b0", 160
+
+    if "backbone.patch_embed.proj.weight" in state:
+        return "vit_large_patch16_224", 224
+
+    head_w = state.get("classifier.1.weight")
+    if isinstance(head_w, torch.Tensor) and head_w.ndim == 2:
+        in_features = int(head_w.shape[1])
+        if in_features == 1536:
+            return "efficientnet_b3", 224
+        if in_features == 1024:
+            return "vit_large_patch16_224", 224
+    return "efficientnet_b0", 160
+
+
 class DiabeticRetinopathyClassifier:
     """
-    Clinical DR Classifier wrapping the trained EfficientNet-B0 checkpoint,
-    calibrated temperature scaling, and entropy calculation.
+    Clinical DR Classifier wrapping trained PyTorch checkpoints (EfficientNet-B0,
+    EfficientNet-B3, or RETFound ViT-Large), calibrated temperature scaling, and entropy calculation.
     """
 
-    def __init__(self):
+    def __init__(self, weights_path: Optional[str] = None):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model: Optional[DRGrader] = None
+        self.backbone_name: str = "efficientnet_b0"
+        self.input_size: int = 160
         self.temperature: float = 1.0
         self.model_status = ModelStatus.MODEL_UNAVAILABLE
-        self.weights_path = Path(__file__).resolve().parent.parent.parent / "data" / "weights" / "efficientnet_b0_dr.pth"
-        self.temp_path = Path(__file__).resolve().parent.parent.parent / "data" / "weights" / "efficientnet_b0_temp.pt"
+
+        backend_root = Path(__file__).resolve().parent.parent.parent
+        env_weights = os.environ.get("DR_MODEL_WEIGHTS_PATH", "").strip()
+        if weights_path:
+            self.weights_path = Path(weights_path)
+        elif env_weights:
+            self.weights_path = Path(env_weights)
+        elif (backend_root / "models" / "best_dr_model.pth").exists():
+            self.weights_path = backend_root / "models" / "best_dr_model.pth"
+        elif (backend_root / "data" / "weights" / "best_dr_model.pth").exists():
+            self.weights_path = backend_root / "data" / "weights" / "best_dr_model.pth"
+        else:
+            self.weights_path = backend_root / "data" / "weights" / "efficientnet_b0_dr.pth"
+
+        self.temp_path = backend_root / "data" / "weights" / "efficientnet_b0_temp.pt"
         
         self._load_trained_checkpoint()
 
     def _load_trained_checkpoint(self):
         try:
-            if self.weights_path.exists():
-                self.model = DRGrader()
-                state = torch.load(str(self.weights_path), map_location=self.device)
-                self.model.load_state_dict(state)
-                self.model.to(self.device)
-                self.model.eval()
+            if not self.weights_path.exists():
+                self.model_status = ModelStatus.MODEL_UNAVAILABLE
+                return
 
-                # Load temperature scaling if present
-                if self.temp_path.exists():
-                    t_val = torch.load(str(self.temp_path), map_location="cpu")
+            try:
+                raw = torch.load(str(self.weights_path), map_location=self.device, weights_only=False)
+            except TypeError:
+                raw = torch.load(str(self.weights_path), map_location=self.device)
+
+            meta_backbone = None
+            meta_temp = None
+            if isinstance(raw, dict) and any(k in raw for k in ("state_dict", "model_state_dict", "model")):
+                state = raw.get("state_dict") or raw.get("model_state_dict") or raw.get("model")
+                meta_backbone = raw.get("backbone") or raw.get("model_name")
+                meta_temp = raw.get("temperature")
+            else:
+                state = raw
+
+            if isinstance(state, dict):
+                state = {
+                    (k[7:] if k.startswith("module.") else k): v
+                    for k, v in state.items()
+                }
+
+            inferred_name, inferred_size = _infer_backbone_from_state(state, hint=meta_backbone)
+            self.backbone_name = inferred_name
+            self.input_size = inferred_size
+            self.model = DRGrader(
+                model_name=inferred_name,
+                dynamic_img_size=("vit" in inferred_name.lower()),
+            )
+            self.model.load_state_dict(state)
+            self.model.to(self.device)
+            self.model.eval()
+
+            if meta_temp is not None:
+                self.temperature = float(meta_temp)
+            elif self.weights_path.name == "efficientnet_b0_dr.pth" and self.temp_path.exists():
+                t_val = torch.load(str(self.temp_path), map_location="cpu")
+                self.temperature = float(t_val.detach().item()) if hasattr(t_val, "detach") else float(t_val)
+            else:
+                companion_temp = self.weights_path.with_name(f"{self.weights_path.stem}_temp.pt")
+                if companion_temp.exists():
+                    t_val = torch.load(str(companion_temp), map_location="cpu")
                     self.temperature = float(t_val.detach().item()) if hasattr(t_val, "detach") else float(t_val)
                 else:
                     self.temperature = 1.0
 
-                self.model_status = ModelStatus.VERIFIED_TRAINED_CHECKPOINT
-            else:
-                self.model_status = ModelStatus.MODEL_UNAVAILABLE
+            self.model_status = ModelStatus.VERIFIED_TRAINED_CHECKPOINT
         except Exception as e:
             print(f"Model initialization notice: {e}")
             self.model_status = ModelStatus.MODEL_UNAVAILABLE
@@ -95,13 +170,18 @@ class DiabeticRetinopathyClassifier:
         start_time = time.perf_counter()
 
         if self.model is not None and self.model_status == ModelStatus.VERIFIED_TRAINED_CHECKPOINT:
+            import cv2
+            img_in = image_rgb_160
+            if "vit" in self.backbone_name.lower() and (img_in.shape[0] != self.input_size or img_in.shape[1] != self.input_size):
+                img_in = cv2.resize(img_in, (self.input_size, self.input_size), interpolation=cv2.INTER_LINEAR)
+
             # 1. Normalize with ImageNet parameters (exact transform from upstream predict.py)
-            img_norm = image_rgb_160.astype(np.float32) / 255.0
+            img_norm = img_in.astype(np.float32) / 255.0
             mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
             std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
             img_norm = (img_norm - mean) / std
 
-            # Convert to Tensor (1, 3, 160, 160)
+            # Convert to Tensor (1, 3, H, W)
             tensor = torch.from_numpy(img_norm).permute(2, 0, 1).unsqueeze(0).float().to(self.device)
 
             with torch.no_grad():

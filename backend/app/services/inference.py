@@ -80,13 +80,20 @@ class RetinalInferencePipeline:
         n_samples = num_mc_samples or self.num_mc_samples
 
         if self.classifier.model is not None and self.classifier.model_status == ModelStatus.VERIFIED_TRAINED_CHECKPOINT:
+            import cv2
+            backbone_name = getattr(self.classifier, "backbone_name", "efficientnet_b0")
+            input_size = int(getattr(self.classifier, "input_size", 160))
+            img_in = image_rgb_160
+            if "vit" in str(backbone_name).lower() and (img_in.shape[0] != input_size or img_in.shape[1] != input_size):
+                img_in = cv2.resize(img_in, (input_size, input_size), interpolation=cv2.INTER_LINEAR)
+
             # 1. Normalize with ImageNet parameters
-            img_norm = image_rgb_160.astype(np.float32) / 255.0
+            img_norm = img_in.astype(np.float32) / 255.0
             mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
             std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
             img_norm = (img_norm - mean) / std
 
-            # Tensor (1, 3, 160, 160)
+            # Tensor (1, 3, H, W)
             tensor = torch.from_numpy(img_norm).permute(2, 0, 1).unsqueeze(0).float().to(self.classifier.device)
 
             # 2. Run Monte Carlo Dropout Epistemic Uncertainty Estimation
@@ -119,7 +126,7 @@ class RetinalInferencePipeline:
                 "inference_time_ms": elapsed_ms,
                 "temperature": round(self.classifier.temperature, 4),
                 "model_status": self.classifier.model_status,
-                "model_provenance": "EfficientNet-B0 (APTOS 2019 Trained Checkpoint + OATML BDL MC Dropout + Split Conformal)",
+                "model_provenance": f"{getattr(self.classifier, 'backbone_name', 'efficientnet_b0')} (Trained Checkpoint + OATML BDL MC Dropout + Split Conformal)",
                 "is_verified_checkpoint": True,
                 "device_used": str(self.classifier.device),
             })
