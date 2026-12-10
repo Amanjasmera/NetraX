@@ -69,33 +69,31 @@ def test_clinic_patient_visit_od_os_priority_verify_pdf():
         assert health_body["connected"] is True
         assert isinstance(health_body["total_patients"], int)
 
-        # 2. Register + login technician & doctor
-        tech_email = f"tech_{uid}@netrax.ai"
-        doc_email = f"doc_{uid}@netrax.ai"
-        reg_tech = client.post(
+        # 2. Verify self-signup & general user login are disabled, then log in as Doctor
+        reg_disabled = client.post(
             "/api/auth/register",
             json={
-                "full_name": f"Tech Operator {uid}",
-                "email": tech_email,
+                "full_name": f"Blocked User {uid}",
+                "email": f"blocked_{uid}@netrax.ai",
                 "password": "Password123!",
-                "role": "technician",
+                "role": "user",
             },
         )
-        assert reg_tech.status_code == 201
-        tech_token = reg_tech.json()["access_token"]
+        assert reg_disabled.status_code in (404, 405)
 
-        reg_doc = client.post(
-            "/api/auth/register",
-            json={
-                "full_name": f"Dr Clinic {uid}",
-                "email": doc_email,
-                "password": "Password123!",
-                "role": "doctor",
-                "license_id": f"MCI-{uid.upper()}",
-            },
+        user_login_blocked = client.post(
+            "/api/auth/login",
+            json={"email": "user@netrax.ai", "password": "user123"},
         )
-        assert reg_doc.status_code == 201
-        doc_token = reg_doc.json()["access_token"]
+        assert user_login_blocked.status_code == 403
+
+        doc_login = client.post(
+            "/api/auth/login",
+            json={"email": "doctor@netrax.ai", "password": "doctor123"},
+        )
+        assert doc_login.status_code == 200
+        doc_token = doc_login.json()["access_token"]
+        tech_token = doc_token
 
         tech_headers = {"Authorization": f"Bearer {tech_token}"}
         doc_headers = {"Authorization": f"Bearer {doc_token}"}
@@ -529,12 +527,14 @@ def test_clinic_search_history_followups_reminder_and_branded_pdf(tmp_path):
     import pypdf
 
     init_db()
+    uid = uuid.uuid4().hex[:6].upper()
+    custom_code = f"NX-2026-{uid}"
     with TestClient(app) as client:
         # 1. Create patient with custom patient_code + unique phone
         res_pat = client.post(
             "/api/patients",
             json={
-                "patient_code": "NX-2026-9901",
+                "patient_code": custom_code,
                 "full_name": "Sunita Devi",
                 "age": 59,
                 "gender": "Female",
@@ -546,12 +546,12 @@ def test_clinic_search_history_followups_reminder_and_branded_pdf(tmp_path):
         )
         assert res_pat.status_code == 201
         pat_id = res_pat.json()["id"]
-        assert res_pat.json()["patient_code"] == "NX-2026-9901"
+        assert res_pat.json()["patient_code"] == custom_code
 
         # 2. Instant phone & patient_code lookup via /api/patients/search
         res_search = client.get("/api/patients/search?phone=9811122233")
         assert res_search.status_code == 200
-        assert any(p["patient_code"] == "NX-2026-9901" for p in res_search.json())
+        assert any(p["patient_code"] == custom_code for p in res_search.json())
 
         # 3. Create 2 visits with different follow-up windows (overdue vs 3m vs 6m)
         db = SessionLocal()

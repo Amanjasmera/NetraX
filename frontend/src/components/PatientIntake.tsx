@@ -515,7 +515,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
         <div className="space-y-1">
           <div className="flex items-center space-x-2">
             <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/30">
-              Reception / Technician Desk
+              Reception Desk
             </span>
             {patientCode && (
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-teal-500/15 text-teal-300 border border-teal-500/35">

@@ -7,7 +7,7 @@ import { FollowUpList } from './components/FollowUpList';
 import { ReportModal } from './components/ReportModal';
 import { AuthModal } from './components/AuthModal';
 import { ScreeningDetail, UserProfile } from './types';
-import { getStoredUser, clearAuthSession } from './services/api';
+import { getStoredUser, clearAuthSession, isDoctorUser } from './services/api';
 import { AlertTriangle, LogIn, Lock } from 'lucide-react';
 
 const initialPatientState: ActivePatientState = {
@@ -43,27 +43,37 @@ const VALID_TABS: NavigationTab[] = [
   'studio',
 ];
 
-export default function App() {
-  // Authentication & RBAC User State
-  const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => getStoredUser());
-  const [authRolePref, setAuthRolePref] = useState<'user' | 'doctor'>('user');
-  const [authNoticeMessage, setAuthNoticeMessage] = useState<string | null>(null);
+function getInitialDoctorUser(): UserProfile | null {
+  const user = getStoredUser();
+  if (user && isDoctorUser(user)) {
+    return user;
+  }
+  if (user) {
+    clearAuthSession();
+  }
+  return null;
+}
 
+export default function App() {
+  // Strictly Doctor-Only Authentication State
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => getInitialDoctorUser());
+  const [authNoticeMessage, setAuthNoticeMessage] = useState<string | null>(null);
+  const [pendingTab, setPendingTab] = useState<NavigationTab | null>(null);
   const [doctorPendingCount, setDoctorPendingCount] = useState<number | null>(null);
 
-  // Default active tab based on role and URL parameters (preserves Info/Home when logged out)
   const [activeTab, setActiveTab] = useState<NavigationTab>(() => {
     const params = new URLSearchParams(window.location.search);
     const rawTab = params.get('tab');
-    const tabParam = (rawTab === 'doctor-portal' ? 'review' : rawTab === 'studio' ? 'intake' : rawTab) as NavigationTab | null;
-    const user = getStoredUser();
+    const tabParam = (
+      rawTab === 'doctor-portal' ? 'review' : rawTab === 'studio' ? 'intake' : rawTab
+    ) as NavigationTab | null;
+    const doctorUser = getInitialDoctorUser();
 
-    if (user) {
-      const userIsDoctor = ['doctor', 'clinician', 'admin'].includes((user.role || '').toLowerCase());
+    if (doctorUser) {
       if (tabParam && VALID_TABS.includes(tabParam)) {
         return tabParam;
       }
-      return userIsDoctor ? 'review' : 'intake';
+      return 'review';
     }
 
     if (tabParam === 'info') return 'info';
@@ -77,6 +87,8 @@ export default function App() {
   const [isReportOpen, setIsReportOpen] = useState(false);
   const [isAuthOpen, setIsAuthOpen] = useState(false);
   const infoIframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  const isDoctorAuthenticated = Boolean(currentUser && isDoctorUser(currentUser));
 
   const syncIframeAuth = (user: UserProfile | null) => {
     try {
@@ -93,8 +105,8 @@ export default function App() {
     setActiveScreening(null);
     setCurrentUser(user);
     setAuthNoticeMessage(null);
-    const nextIsDoctor = ['doctor', 'clinician', 'admin'].includes((user.role || '').toLowerCase());
-    const targetTab: NavigationTab = nextIsDoctor ? 'review' : 'intake';
+    const targetTab: NavigationTab = pendingTab || 'review';
+    setPendingTab(null);
     setActiveTab(targetTab);
     const url = new URL(window.location.href);
     url.searchParams.set('tab', targetTab);
@@ -104,6 +116,7 @@ export default function App() {
   const handleLogout = () => {
     clearAuthSession();
     setCurrentUser(null);
+    setPendingTab(null);
     setActiveScreening(null);
     setActivePatient(initialPatientState);
     setDoctorPendingCount(null);
@@ -127,8 +140,7 @@ export default function App() {
         const mappedTab = data.tab === 'demo' ? 'intake' : (data.tab as NavigationTab);
         handleTabChange(mappedTab);
       } else if (data.type === 'NETRAX_AUTH_OPEN') {
-        setAuthRolePref(data.role === 'doctor' ? 'doctor' : 'user');
-        setAuthNoticeMessage(null);
+        setAuthNoticeMessage('Sign in with Doctor credentials to access the clinic workspace.');
         setIsAuthOpen(true);
       } else if (data.type === 'NETRAX_LOGOUT') {
         handleLogout();
@@ -143,18 +155,19 @@ export default function App() {
     const rawTab = params.get('tab');
     const tabParam = rawTab as NavigationTab | null;
     const authParam = params.get('auth');
-    const user = getStoredUser();
+    const doctorUser = getInitialDoctorUser();
 
-    if (authParam === 'login' && !user) {
-      setAuthRolePref('user');
+    if (authParam === 'login' && !doctorUser) {
       setAuthNoticeMessage(null);
       setIsAuthOpen(true);
     }
 
-    if (!user && tabParam && ['intake', 'studio', 'review', 'doctor-portal', 'followups'].includes(tabParam)) {
+    if (!doctorUser && tabParam && ['intake', 'studio', 'review', 'doctor-portal', 'followups'].includes(tabParam)) {
+      const normalized =
+        tabParam === 'doctor-portal' ? 'review' : tabParam === 'studio' ? 'intake' : tabParam;
+      setPendingTab(normalized);
       setActiveTab('home');
-      setAuthRolePref(tabParam === 'review' || tabParam === 'doctor-portal' ? 'doctor' : 'user');
-      setAuthNoticeMessage('Please sign in with clinic credentials to access the diagnostic workspace.');
+      setAuthNoticeMessage('Doctor Login required to open Reception Desk, Doctor Cabin, or Follow-Ups.');
       setIsAuthOpen(true);
       const url = new URL(window.location.href);
       url.searchParams.set('tab', 'home');
@@ -167,8 +180,9 @@ export default function App() {
     const normalizedTab: NavigationTab =
       tab === 'doctor-portal' ? 'review' : tab === 'studio' ? 'intake' : tab;
 
-    // Preserve untouched Info / Home landing routes cleanly
+    // Keep public Info / Home landing routes accessible without login
     if (normalizedTab === 'info' || normalizedTab === 'home') {
+      setPendingTab(null);
       setActiveTab(normalizedTab);
       const url = new URL(window.location.href);
       url.searchParams.set('tab', normalizedTab);
@@ -176,10 +190,10 @@ export default function App() {
       return;
     }
 
-    // Clinic Workspace Guard: require login for Intake, Doctor Cabin & Follow-Up List
-    if (!currentUser) {
-      setAuthRolePref(normalizedTab === 'review' ? 'doctor' : 'user');
-      setAuthNoticeMessage('Please sign in to access the NETRA X Retina Clinic workspace.');
+    // Protect all clinical tabs (Reception Desk, Doctor Cabin, Follow-Ups)
+    if (!isDoctorAuthenticated) {
+      setPendingTab(normalizedTab);
+      setAuthNoticeMessage('Doctor Login required to access clinic workflows.');
       setIsAuthOpen(true);
       return;
     }
@@ -192,21 +206,20 @@ export default function App() {
 
   return (
     <div className="min-h-screen w-full overflow-x-clip bg-[#04070d] text-[#eaf3ff] flex flex-col font-sans selection:bg-[#35b6ff] selection:text-[#04070d]">
-      {/* Persistent Navigation Bar */}
+      {/* Identical Fixed Top Navigation Bar Across Every Page */}
       <Header
         activeTab={activeTab}
         onTabChange={handleTabChange}
         currentUser={currentUser}
         doctorPendingCount={doctorPendingCount}
         onOpenAuth={() => {
-          setAuthRolePref('user');
           setAuthNoticeMessage(null);
           setIsAuthOpen(true);
         }}
         onLogout={handleLogout}
       />
 
-      {/* VIEW: FULL-SCREEN INTERACTIVE EYE & CLINICAL GUIDE (INFO - UNTOUCHED) */}
+      {/* VIEW: INTERACTIVE 3D EYE & CLINICAL GUIDE (INFO - UNTOUCHED) */}
       {activeTab === 'info' ? (
         <div className="fixed inset-0 w-full h-[100dvh] bg-[#04070d] overflow-hidden z-10">
           <iframe
@@ -236,30 +249,29 @@ export default function App() {
             </div>
           )}
 
-          {/* Guest Barrier if unauthenticated user reaches clinical route */}
-          {!currentUser && !['home', 'info'].includes(activeTab) && (
+          {/* Doctor-Only Guard for Unauthenticated Clinical Routes */}
+          {!isDoctorAuthenticated && !['home', 'info'].includes(activeTab) && (
             <div className="min-h-[480px] flex items-center justify-center p-4">
-              <div className="max-w-md w-full p-8 rounded-3xl bg-[#0F172A] border border-sky-500/30 text-center shadow-2xl space-y-5">
-                <div className="w-16 h-16 rounded-2xl bg-sky-500/10 border border-sky-500/20 text-sky-400 mx-auto flex items-center justify-center">
+              <div className="max-w-md w-full p-8 rounded-3xl bg-[#0F172A] border border-teal-500/30 text-center shadow-2xl space-y-5">
+                <div className="w-16 h-16 rounded-2xl bg-teal-500/10 border border-teal-500/20 text-teal-400 mx-auto flex items-center justify-center">
                   <Lock className="w-8 h-8" />
                 </div>
                 <div>
-                  <h2 className="text-xl font-bold text-white font-heading">Clinic Sign-In Required</h2>
+                  <h2 className="text-xl font-bold text-white font-heading">Doctor Login Required</h2>
                   <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-                    Sign in with a Clinic Reception/Technician or Ophthalmologist account to access patient registration, retinal screening, Doctor Cabin reviews, and follow-up tracking.
+                    Sign in with authorized Doctor credentials to access Reception Desk intake, Doctor Cabin diagnostic reviews, and Follow-Up reminders.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => {
-                    setAuthRolePref('user');
-                    setAuthNoticeMessage('Please sign in to access clinical workflows.');
+                    setAuthNoticeMessage('Doctor Login required to access clinic workflows.');
                     setIsAuthOpen(true);
                   }}
-                  className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-500 hover:from-sky-400 hover:to-cyan-400 text-slate-950 font-bold text-xs transition flex items-center justify-center space-x-1.5"
+                  className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-sky-500 to-teal-500 hover:from-sky-400 hover:to-teal-400 text-slate-950 font-bold text-xs transition flex items-center justify-center space-x-1.5"
                 >
                   <LogIn className="w-4 h-4" />
-                  <span>Clinic Sign In</span>
+                  <span>Doctor Login</span>
                 </button>
               </div>
             </div>
@@ -270,16 +282,15 @@ export default function App() {
             <HomeView
               currentUser={currentUser}
               onNavigateTab={(t) => handleTabChange(t === 'demo' ? 'intake' : (t as NavigationTab))}
-              onOpenAuthWithRole={(role) => {
-                setAuthRolePref(role);
-                setAuthNoticeMessage(null);
+              onOpenAuthWithRole={() => {
+                setAuthNoticeMessage('Sign in with Doctor credentials to open the clinic workspace.');
                 setIsAuthOpen(true);
               }}
             />
           )}
 
-          {/* TAB 1: RECEPTION / TECHNICIAN DESK */}
-          {currentUser && (activeTab === 'intake' || activeTab === 'studio') && (
+          {/* TAB 1: RECEPTION DESK (PROTECTED) */}
+          {isDoctorAuthenticated && (activeTab === 'intake' || activeTab === 'studio') && (
             <PatientIntake
               initialPatient={activePatient}
               onSaveAndProceed={(updated) => setActivePatient(updated)}
@@ -291,21 +302,20 @@ export default function App() {
             />
           )}
 
-          {/* TAB 2: DOCTOR CABIN DASHBOARD */}
-          {currentUser && (activeTab === 'review' || activeTab === 'doctor-portal') && (
+          {/* TAB 2: DOCTOR CABIN DASHBOARD (PROTECTED) */}
+          {isDoctorAuthenticated && (activeTab === 'review' || activeTab === 'doctor-portal') && (
             <DoctorPortal
               onPendingCountChange={(count) => setDoctorPendingCount(count)}
               onNavigateHome={() => handleTabChange('intake')}
               onOpenLoginModal={() => {
-                setAuthRolePref('doctor');
-                setAuthNoticeMessage('Sign in with an Ophthalmologist account to open Doctor Cabin.');
+                setAuthNoticeMessage('Sign in with Doctor credentials to open Doctor Cabin.');
                 setIsAuthOpen(true);
               }}
             />
           )}
 
-          {/* TAB 3: FOLLOW-UP REMINDER LIST */}
-          {currentUser && activeTab === 'followups' && <FollowUpList />}
+          {/* TAB 3: FOLLOW-UPS REMINDER LIST (PROTECTED) */}
+          {isDoctorAuthenticated && activeTab === 'followups' && <FollowUpList />}
         </main>
       )}
 
@@ -318,7 +328,7 @@ export default function App() {
         />
       )}
 
-      {/* Role-Based Authentication & Registration Modal */}
+      {/* Doctor-Only Authentication Modal */}
       <AuthModal
         isOpen={isAuthOpen}
         onClose={() => {
@@ -326,7 +336,6 @@ export default function App() {
           setAuthNoticeMessage(null);
         }}
         onAuthSuccess={handleAuthSuccess}
-        initialRole={authRolePref}
         noticeMessage={authNoticeMessage || undefined}
       />
     </div>

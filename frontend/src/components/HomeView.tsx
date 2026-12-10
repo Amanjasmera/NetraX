@@ -4,12 +4,10 @@ import {
   Activity,
   Stethoscope,
   Sparkles,
-  UserCheck,
   ShieldCheck,
   ArrowRight,
   CheckCircle2,
   ChevronRight,
-  User as UserIcon,
   LogIn,
   Scan,
 } from 'lucide-react';
@@ -199,80 +197,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
       </section>
 
       {/* =========================================================================
-          SECTION 2: CHOOSE YOUR PORTAL TO CONTINUE (2-Column Balanced Grid)
+          SECTION 2: DOCTOR & CLINIC PORTAL (Single Centered Clinician Card)
           ========================================================================= */}
       <section id="portal-selection" className="space-y-6">
         <div className="text-center space-y-1.5">
           <p className="text-xs font-bold uppercase tracking-widest text-teal-400">
-            Role-Based Workspaces
+            Clinician Workspace
           </p>
           <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
-            Choose Your Portal to Continue
+            Doctor &amp; Clinic Portal
           </h2>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {/* Card 1: Patients & Health Workers */}
-          <div className="min-w-0 p-6 sm:p-8 rounded-3xl bg-gradient-to-b from-[#0F172A] to-[#0b1222] border border-sky-500/30 shadow-xl space-y-5 hover:border-sky-400/50 transition-all flex flex-col justify-between">
-            <div className="space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <div className="w-11 h-11 rounded-2xl bg-sky-500/20 border border-sky-400/30 text-sky-400 flex items-center justify-center shrink-0">
-                  <UserIcon className="w-5 h-5" />
-                </div>
-                <span className="px-3 py-1 rounded-full text-[11px] font-semibold bg-sky-500/10 text-sky-300 border border-sky-500/20">
-                  Health Camp & Intake
-                </span>
-              </div>
-
-              <div>
-                <h3 className="text-xl font-bold text-white tracking-tight">
-                  For Patients & Health Workers
-                </h3>
-                <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed">
-                  Register patients at clinics or camps, upload eye photos, view clear AI screening results, and receive doctor-verified advice.
-                </p>
-              </div>
-
-              <div className="space-y-2.5 text-xs sm:text-sm text-slate-300 pt-1">
-                <div className="flex items-center space-x-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
-                  <span>Easy-to-read scan results with plain next steps</span>
-                </div>
-                <div className="flex items-center space-x-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
-                  <span>One-click request for eye specialist review</span>
-                </div>
-                <div className="flex items-center space-x-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
-                  <span>Downloadable bilingual report in English & Hindi</span>
-                </div>
-              </div>
-            </div>
-
-            <div className="pt-5 border-t border-white/5">
-              {currentUser && !isDoctor ? (
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('intake')}
-                  className="w-full py-3.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-sm transition-all shadow-lg shadow-sky-500/20 flex items-center justify-center space-x-2"
-                >
-                  <UserCheck className="w-4 h-4" />
-                  <span>Enter Patient Intake Workspace</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => onOpenAuthWithRole('user')}
-                  className="w-full py-3.5 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-500 hover:from-sky-400 hover:to-cyan-400 text-slate-950 font-extrabold text-sm transition-all shadow-lg shadow-sky-500/25 flex items-center justify-center space-x-2"
-                >
-                  <LogIn className="w-4 h-4" />
-                  <span>User Login / Register</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Card 2: Doctors & Specialists */}
+        <div className="max-w-xl mx-auto">
+          {/* Single Centered Card: Doctors & Specialists */}
           <div className="min-w-0 p-6 sm:p-8 rounded-3xl bg-gradient-to-b from-[#0F172A] to-[#09151f] border border-teal-500/30 shadow-xl space-y-5 hover:border-teal-400/50 transition-all flex flex-col justify-between">
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
@@ -286,10 +224,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
               <div>
                 <h3 className="text-xl font-bold text-white tracking-tight">
-                  For Doctors & Specialists
+                  For Doctors &amp; Specialists
                 </h3>
                 <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed">
-                  Review incoming eye scans with zoom & pan tools, confirm or adjust AI risk grades, sign off reports, and contact patients directly.
+                  Review incoming eye scans with zoom &amp; pan tools, confirm or adjust AI risk grades, sign off reports, and contact patients directly.
                 </p>
               </div>
 
@@ -304,7 +242,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 </div>
                 <div className="flex items-center space-x-2.5">
                   <ShieldCheck className="w-4 h-4 text-teal-400 shrink-0" />
-                  <span>Connect clinic camera & contact patients via Call/WhatsApp</span>
+                  <span>Connect clinic camera &amp; contact patients via Call/WhatsApp</span>
                 </div>
               </div>
             </div>

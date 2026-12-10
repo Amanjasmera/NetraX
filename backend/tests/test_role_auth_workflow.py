@@ -26,7 +26,6 @@ from app.core.auth import (
     require_doctor
 )
 from app.api.routes_auth import (
-    register,
     login,
     get_current_user_profile
 )
@@ -46,56 +45,35 @@ def db_session():
     db.close()
 
 
-def test_auth_registration_and_login_flow(db_session):
+def test_auth_doctor_only_login_flow(db_session):
     """
-    Tests:
-    1. POST /api/auth/register for both 'user' and 'doctor'
-    2. POST /api/auth/login returns access_token, role, full_name
-    3. GET /api/auth/me returns current user profile
+    Tests Doctor-only authentication:
+    1. General user login is blocked (HTTP 403)
+    2. Doctor login via POST /api/auth/login returns access_token, role='doctor', full_name
+    3. GET /api/auth/me returns current doctor profile
     """
     uid = uuid.uuid4().hex[:6]
-    user_email = f"asha_{uid}@healthcamp.org"
     doc_email = f"dr_{uid}@hospital.org"
 
-    # 1. Register User (Patient / Health Worker)
-    user_payload = UserRegisterRequest(
-        full_name="Asha Worker Sangeeta",
-        email=user_email,
-        password="SecurePassword123!",
-        role="user"
-    )
-    user_auth = register(user_payload, db=db_session)
-    assert user_auth.access_token is not None
-    assert user_auth.token is not None
-    assert user_auth.role == "user"
-    assert user_auth.full_name == "Asha Worker Sangeeta"
-    assert user_auth.user.email == user_email
-
-    # 2. Register Doctor (Clinician)
-    doc_payload = UserRegisterRequest(
-        full_name="Dr. Amit Roy, MS",
+    doc_user = User(
+        username=f"dr_{uid}",
         email=doc_email,
-        password="DocPassword123!",
-        role="doctor",
-        license_id=f"MCI-OPH-{uid.upper()}"
+        password_hash=hash_password("DocPassword123!"),
+        full_name="Dr. Amit Roy, MS",
+        role="Doctor",
+        license_id=f"MCI-OPH-{uid.upper()}",
+        license_number=f"MCI-OPH-{uid.upper()}",
+        is_verified=True,
     )
-    doc_auth = register(doc_payload, db=db_session)
-    assert doc_auth.access_token is not None
-    assert doc_auth.role == "doctor"
-    assert doc_auth.full_name == "Dr. Amit Roy, MS"
-    assert doc_auth.user.license_id == f"MCI-OPH-{uid.upper()}"
+    db_session.add(doc_user)
+    db_session.commit()
 
-    # 3. Login as User
-    login_user_req = UserLoginRequest(
-        email=user_email,
-        password="SecurePassword123!"
-    )
-    login_user_auth = login(login_user_req, db=db_session)
-    assert login_user_auth.access_token is not None
-    assert login_user_auth.role == "user"
-    assert login_user_auth.full_name == "Asha Worker Sangeeta"
+    # 1. General user login rejected
+    with pytest.raises(HTTPException) as exc_info:
+        login(UserLoginRequest(email="user@netrax.ai", password="user123"), db=db_session)
+    assert exc_info.value.status_code == 403
 
-    # 4. Login as Doctor
+    # 2. Login as Doctor
     login_doc_req = UserLoginRequest(
         email=doc_email,
         password="DocPassword123!"
@@ -105,14 +83,7 @@ def test_auth_registration_and_login_flow(db_session):
     assert login_doc_auth.role == "doctor"
     assert login_doc_auth.full_name == "Dr. Amit Roy, MS"
 
-    # 5. Profile Check GET /api/auth/me
-    user_profile = get_current_user_profile(
-        authorization=f"Bearer {login_user_auth.access_token}",
-        db=db_session
-    )
-    assert user_profile.email == user_email
-    assert user_profile.role.lower() == "user"
-
+    # 3. Profile Check GET /api/auth/me
     doc_profile = get_current_user_profile(
         authorization=f"Bearer {login_doc_auth.access_token}",
         db=db_session

@@ -95,10 +95,13 @@ def test_app_lifespan_initializes_tables_and_role_workflows():
 
         db = db_module.SessionLocal()
         try:
-            # Seeded user login & doctor endpoint restriction
-            user_login = login(UserLoginRequest(email="user@netrax.ai", password="user123"), db=db)
-            assert user_login.role == "user"
-            user_obj = get_current_user_from_token(user_login.access_token, db)
+            # General user login is disabled (403 Forbidden), and require_doctor restricts non-doctor users
+            with pytest.raises(HTTPException) as login_exc:
+                login(UserLoginRequest(email="user@netrax.ai", password="user123"), db=db)
+            assert login_exc.value.status_code == 403
+
+            from app.models import User as UserModel
+            user_obj = db.query(UserModel).filter(UserModel.username == "user").first()
             assert user_obj is not None
 
             with pytest.raises(HTTPException) as exc_info:

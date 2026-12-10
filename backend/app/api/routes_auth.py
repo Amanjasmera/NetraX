@@ -1,5 +1,4 @@
-import uuid
-from typing import Optional, List
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Header, status
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
@@ -7,139 +6,68 @@ from sqlalchemy import or_
 from app.database import get_db
 from app.models import (
     User,
-    UserRegisterRequest,
     UserLoginRequest,
     UserProfileUpdateRequest,
     UserResponse,
-    AuthResponse
+    AuthResponse,
 )
 from app.core.auth import (
     hash_password,
     verify_password,
     create_access_token,
-    verify_access_token,
     get_current_user_from_token,
-    get_current_user,
-    seed_default_users
+    seed_default_users,
 )
 
 router = APIRouter(prefix="/auth", tags=["Authentication & RBAC"])
 
-
-@router.post(
-    "/register",
-    response_model=AuthResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Register New User or Doctor Account"
-)
-def register(req: UserRegisterRequest, db: Session = Depends(get_db)):
-    """
-    Registers a new user in PostgreSQL / SQLite and assigns their RBAC role:
-    - 'user' / 'technician': Clinic Technician / Screening Operator / Health Worker
-    - 'doctor': Ophthalmologist / Clinician (Doctor Review queue, override, verification & PDF sign-off)
-    - 'admin': Clinic Administrator
-    """
-    raw_role = (req.role or "user").strip()
-    role_lower = raw_role.lower()
-    if role_lower not in ["user", "technician", "doctor", "admin"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid role selected. Allowed roles are 'user', 'technician', 'doctor', or 'admin'."
-        )
-
-    role_map = {
-        "user": "User",
-        "doctor": "Doctor",
-        "technician": "technician",
-        "admin": "admin",
-    }
-    role_db = role_map[role_lower]
-    effective_username = req.username.strip() if req.username else req.email.strip().lower().split("@")[0]
-    effective_email = req.email.strip().lower()
-
-    # Check for existing username or email
-    existing_user = db.query(User).filter(
-        or_(
-            User.username == effective_username,
-            User.email == effective_email
-        )
-    ).first()
-    if existing_user:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Username or email address is already registered."
-        )
-
-    license_val = req.license_id or req.license_number
-    new_user = User(
-        username=effective_username,
-        email=effective_email,
-        password_hash=hash_password(req.password),
-        full_name=req.full_name.strip(),
-        role=role_db,
-        license_id=license_val.strip() if license_val else None,
-        license_number=license_val.strip() if license_val else None,
-        is_verified=True
-    )
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
-
-    token = create_access_token(user_id=new_user.id, role=new_user.role)
-    user_resp = UserResponse.from_orm(new_user)
-
-    return AuthResponse(
-        access_token=token,
-        token=token,
-        token_type="bearer",
-        role=new_user.role.lower(),
-        full_name=new_user.full_name,
-        user=user_resp
-    )
+ALLOWED_DOCTOR_ROLES = {"doctor", "clinician", "admin"}
 
 
 @router.post(
     "/login",
     response_model=AuthResponse,
     status_code=status.HTTP_200_OK,
-    summary="User / Doctor Authentication & JWT Token Issue"
+    summary="Doctor Authentication & JWT Token Issue",
 )
 def login(req: UserLoginRequest, db: Session = Depends(get_db)):
     """
-    Authenticates a user by email or username.
-    Returns JWT access_token, role, and full_name for role-based access control.
+    Authenticates authorized Doctor / Clinic credentials by email or username.
+    General public user login is disabled.
     """
-    # Ensure default accounts exist if database is fresh
     seed_default_users(db)
 
     identifier = (req.email or req.username or "").strip()
     if not identifier:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email or username is required."
+            detail="Email or username is required.",
+        )
+
+    if req.role and req.role.strip().lower() not in ALLOWED_DOCTOR_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="General user login is disabled. Only authorized Doctor login is permitted.",
         )
 
     user = db.query(User).filter(
         or_(
             User.username == identifier,
-            User.email == identifier.lower()
+            User.email == identifier.lower(),
         )
     ).first()
 
     if not user or not verify_password(req.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid username or password. Please check your credentials."
+            detail="Invalid doctor credentials. Please verify your email/username and password.",
         )
 
-    # Validate category/role match if a specific portal role was requested
-    if req.role:
-        expected_role = req.role.strip().lower()
-        if user.role.lower() != expected_role:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Category mismatch: This account is registered as '{user.role}', but you selected '{req.role}'. Please select '{user.role}' category to log in."
-            )
+    if (user.role or "").strip().lower() not in ALLOWED_DOCTOR_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="General user login is disabled. Please sign in with an authorized Doctor account.",
+        )
 
     token = create_access_token(user_id=user.id, role=user.role)
     user_resp = UserResponse.from_orm(user)
@@ -150,7 +78,7 @@ def login(req: UserLoginRequest, db: Session = Depends(get_db)):
         token_type="bearer",
         role=user.role.lower(),
         full_name=user.full_name,
-        user=user_resp
+        user=user_resp,
     )
 
 
@@ -158,19 +86,19 @@ def login(req: UserLoginRequest, db: Session = Depends(get_db)):
     "/me",
     response_model=UserResponse,
     status_code=status.HTTP_200_OK,
-    summary="Get Authenticated User Profile & Role"
+    summary="Get Authenticated Doctor Profile",
 )
 def get_current_user_profile(
     authorization: Optional[str] = Header(None),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     """
-    Retrieves the authenticated user's profile and verified role from their Bearer token.
+    Retrieves the authenticated doctor's profile from their Bearer token.
     """
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing or invalid Authorization header."
+            detail="Missing or invalid Authorization header.",
         )
 
     token = authorization.split("Bearer ", 1)[1].strip()
@@ -178,7 +106,13 @@ def get_current_user_profile(
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session expired or invalid token. Please log in again."
+            detail="Session expired or invalid token. Please log in again.",
+        )
+
+    if (user.role or "").strip().lower() not in ALLOWED_DOCTOR_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access restricted to authorized Doctor accounts.",
         )
 
     return UserResponse.from_orm(user)
@@ -188,20 +122,20 @@ def get_current_user_profile(
     "/profile",
     response_model=AuthResponse,
     status_code=status.HTTP_200_OK,
-    summary="Update User / Doctor Profile in Database"
+    summary="Update Authenticated Doctor Profile in Database",
 )
 def update_user_profile(
     req: UserProfileUpdateRequest,
     authorization: Optional[str] = Header(None),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     """
-    Updates the authenticated user's personal details, role, or password.
+    Updates the authenticated doctor's personal details, license, or password.
     """
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required: Missing or invalid Authorization header."
+            detail="Authentication required: Missing or invalid Authorization header.",
         )
 
     token = authorization.split("Bearer ", 1)[1].strip()
@@ -209,14 +143,18 @@ def update_user_profile(
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session expired or invalid token. Please log in again."
+            detail="Session expired or invalid token. Please log in again.",
         )
 
-    # 1. Update Full Name
+    if (user.role or "").strip().lower() not in ALLOWED_DOCTOR_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access restricted to authorized Doctor accounts.",
+        )
+
     if req.full_name is not None and req.full_name.strip():
         user.full_name = req.full_name.strip()
 
-    # 2. Update Email (ensure not taken by another user)
     if req.email is not None and req.email.strip():
         new_email = req.email.strip().lower()
         if new_email != user.email:
@@ -224,45 +162,40 @@ def update_user_profile(
             if existing:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="This email address is already registered to another account."
+                    detail="This email address is already registered to another account.",
                 )
             user.email = new_email
 
-    # 3. Update Category / Role
     if req.role is not None and req.role.strip():
         new_role = req.role.strip().lower()
-        if new_role not in ["user", "technician", "doctor", "admin"]:
+        if new_role not in ALLOWED_DOCTOR_ROLES:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid role selected. Allowed roles are 'user', 'technician', 'doctor', or 'admin'."
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only authorized Doctor / Clinic roles are supported.",
             )
         role_map = {
-            "user": "User",
             "doctor": "Doctor",
-            "technician": "technician",
+            "clinician": "Doctor",
             "admin": "admin",
         }
         user.role = role_map[new_role]
 
-    # 4. Update Medical License
     license_val = req.license_id or req.license_number
     if license_val is not None:
         user.license_id = license_val.strip() if license_val.strip() else None
         user.license_number = license_val.strip() if license_val.strip() else None
 
-    # 5. Update Password
     if req.new_password is not None and req.new_password.strip():
         if not req.current_password or not verify_password(req.current_password, user.hashed_password):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Current password is incorrect. Please verify your current password to set a new one."
+                detail="Current password is incorrect. Please verify your current password to set a new one.",
             )
         user.password_hash = hash_password(req.new_password.strip())
 
     db.commit()
     db.refresh(user)
 
-    # Generate updated token with the latest role
     new_token = create_access_token(user_id=user.id, role=user.role)
     user_resp = UserResponse.from_orm(user)
     return AuthResponse(
@@ -271,58 +204,21 @@ def update_user_profile(
         token_type="bearer",
         role=user.role.lower(),
         full_name=user.full_name,
-        user=user_resp
+        user=user_resp,
     )
 
 
 @router.get(
     "/roles",
-    summary="List Supported RBAC Roles"
+    summary="List Supported Clinical Role",
 )
 def get_roles():
-    """Returns supported clinical platform roles and privileges."""
+    """Returns authorized Doctor / Clinic portal access info."""
     return [
-        {
-            "role": "User",
-            "name": "Standard User / Patient",
-            "description": "Access Diagnostic Studio, Screening Registry, and AI explanations. Doctor Review queue is locked.",
-            "can_review": False
-        },
         {
             "role": "Doctor",
             "name": "Ophthalmologist / Clinician",
-            "description": "Full access to Diagnostic Studio, Registry, Doctor Review queue, grade overrides & active learning sign-offs.",
-            "can_review": True
+            "description": "Full access to Reception Desk, Doctor Cabin review queue, grade overrides, and Follow-Up reminders.",
+            "can_review": True,
         }
     ]
-
-
-@router.post(
-    "/demo-switch",
-    response_model=AuthResponse,
-    summary="1-Click Demo Role Switcher"
-)
-def switch_demo_role(
-    role: str = "Doctor",
-    db: Session = Depends(get_db)
-):
-    """
-    Fast convenience endpoint to switch between demo 'Doctor' and 'User' accounts
-    for immediate interactive platform evaluation.
-    """
-    seed_default_users(db)
-    target_username = "doctor" if role.lower() == "doctor" else "user"
-    user = db.query(User).filter(User.username == target_username).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="Demo account not found.")
-
-    token = create_access_token(user_id=user.id, role=user.role)
-    user_resp = UserResponse.from_orm(user)
-    return AuthResponse(
-        access_token=token,
-        token=token,
-        token_type="bearer",
-        role=user.role.lower(),
-        full_name=user.full_name,
-        user=user_resp
-    )

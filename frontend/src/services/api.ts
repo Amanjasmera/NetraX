@@ -81,6 +81,11 @@ export function formatEyeSideLabel(eyeSide?: string | null, lang: 'en' | 'hi' = 
 // AUTHENTICATION STORAGE & JWT HELPERS
 // =====================================================================
 
+export function isDoctorUser(user?: UserProfile | null): boolean {
+  const role = (user?.role || '').trim().toLowerCase();
+  return ['doctor', 'clinician', 'admin'].includes(role);
+}
+
 export function getAuthToken(): string | null {
   try {
     return localStorage.getItem('netra_auth_token') || localStorage.getItem('token') || null;
@@ -438,19 +443,15 @@ export async function verifyRetinalScan(scanId: number, payload: ScanVerifyPaylo
 
 export async function loginUser(
   identifier: string,
-  password: string,
-  role?: string
+  password: string
 ): Promise<AuthSession> {
-  const payload: any = { password };
-  if (identifier.includes('@')) {
-    payload.email = identifier.trim();
-  } else {
-    payload.username = identifier.trim();
-    payload.email = identifier.trim();
-  }
-  if (role) {
-    payload.role = role.toLowerCase();
-  }
+  const trimmed = identifier.trim();
+  const payload: any = {
+    password,
+    role: 'doctor',
+    username: trimmed,
+    email: trimmed,
+  };
 
   const res = await safeFetch(`${API_BASE}/auth/login`, {
     method: 'POST',
@@ -459,17 +460,20 @@ export async function loginUser(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Login failed. Please check credentials.');
+    throw new Error(err.detail || 'Doctor login failed. Please check your credentials.');
   }
 
   const data = await res.json();
   const token = data.access_token || data.token;
-  const userRole = (data.role || (data.user && data.user.role) || role || 'user').toLowerCase();
+  const userRole = (data.role || (data.user && data.user.role) || 'doctor').toLowerCase();
+  if (!['doctor', 'clinician', 'admin'].includes(userRole)) {
+    throw new Error('General user login is disabled. Only authorized Doctor credentials are permitted.');
+  }
   const user = data.user || {
     id: data.id || '1',
-    full_name: data.full_name || identifier,
-    email: data.email || identifier,
-    role: userRole === 'doctor' ? 'Doctor' : 'User'
+    full_name: data.full_name || trimmed,
+    email: data.email || trimmed,
+    role: 'Doctor'
   };
 
   setAuthSession(token, user, userRole);
@@ -478,51 +482,6 @@ export async function loginUser(
     access_token: token,
     role: userRole,
     full_name: data.full_name || user.full_name,
-    user
-  };
-}
-
-export async function registerUser(data: {
-  full_name: string;
-  email: string;
-  password: string;
-  role: string;
-  license_id?: string;
-  license_number?: string;
-  username?: string;
-}): Promise<AuthSession> {
-  const payload = {
-    ...data,
-    role: data.role.toLowerCase()
-  };
-
-  const res = await safeFetch(`${API_BASE}/auth/register`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Registration failed.');
-  }
-
-  const resData = await res.json();
-  const token = resData.access_token || resData.token;
-  const userRole = (resData.role || (resData.user && resData.user.role) || data.role || 'user').toLowerCase();
-  const user = resData.user || {
-    id: resData.id || '1',
-    full_name: data.full_name,
-    email: data.email,
-    role: userRole === 'doctor' ? 'Doctor' : 'User',
-    license_id: data.license_id
-  };
-
-  setAuthSession(token, user, userRole);
-  return {
-    token,
-    access_token: token,
-    role: userRole,
-    full_name: resData.full_name || data.full_name,
     user
   };
 }
@@ -555,7 +514,7 @@ export async function getCurrentUserProfile(): Promise<UserProfile | null> {
       headers: { Authorization: `Bearer ${token}` }
     });
     if (!res.ok) {
-      if (res.status === 401) {
+      if (res.status === 401 || res.status === 403) {
         clearAuthSession();
       }
       return null;
@@ -564,28 +523,6 @@ export async function getCurrentUserProfile(): Promise<UserProfile | null> {
   } catch {
     return null;
   }
-}
-
-export async function demoSwitchRole(role: string): Promise<AuthSession> {
-  const res = await safeFetch(`${API_BASE}/auth/demo-switch?role=${encodeURIComponent(role)}`, {
-    method: 'POST',
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Demo switch failed');
-  }
-  const resData = await res.json();
-  const token = resData.access_token || resData.token;
-  const user = resData.user;
-  const userRole = (resData.role || user.role).toLowerCase();
-  setAuthSession(token, user, userRole);
-  return {
-    token,
-    access_token: token,
-    role: userRole,
-    full_name: resData.full_name || user.full_name,
-    user
-  };
 }
 
 
