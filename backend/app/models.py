@@ -44,10 +44,11 @@ class User(Base):
     role = Column(String(20), nullable=False, default="technician")
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow, index=True)
 
-    # Compatibility / clinician licensing attributes
+    # Compatibility / clinician licensing & digital signature attributes
     license_id = Column(String(60), nullable=True)
     username = Column(String(60), unique=True, nullable=True, index=True)
     license_number = Column(String(60), nullable=True)
+    signature_data = Column(Text, nullable=True)
     is_verified = Column(Boolean, default=True)
 
     # ORM synonym so legacy code referencing User.hashed_password resolves cleanly
@@ -907,6 +908,14 @@ class VisitSendReportPayload(BaseModel):
     custom_message: Optional[str] = Field(None, max_length=2000)
 
 
+class VisitSendWhatsAppPayload(BaseModel):
+    phone_number: Optional[str] = Field(None, max_length=32)
+
+
+class DoctorSignatureUpdatePayload(BaseModel):
+    signature_data: str = Field(..., min_length=20)
+
+
 class ScanVerifyPayload(BaseModel):
     doctor_override_grade: Optional[int] = Field(None, ge=0, le=4)
     doctor_notes: str = Field(..., min_length=2)
@@ -1006,6 +1015,7 @@ class UserResponse(BaseModel):
     license_id: Optional[str] = None
     license_number: Optional[str] = None
     username: Optional[str] = None
+    signature_data: Optional[str] = None
     created_at: datetime
 
     class Config:

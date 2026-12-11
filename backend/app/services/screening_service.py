@@ -792,7 +792,33 @@ class ScreeningService:
             "next_screening_interval": next_screening_interval,
             "uploaded_by_id": screening.uploaded_by_id,
             "reviewed_by_doctor_id": screening.reviewed_by_doctor_id,
-            "reviewed_by_doctor_name": (screening.reviewed_by_doctor.full_name or screening.reviewed_by_doctor.username) if getattr(screening, "reviewed_by_doctor", None) else (doctor.doctor_name if doctor else None),
+            "reviewed_by_doctor_name": (
+                (screening.reviewed_by_doctor.full_name or screening.reviewed_by_doctor.username)
+                if getattr(screening, "reviewed_by_doctor", None)
+                else (
+                    (scan.doctor.full_name or scan.doctor.username)
+                    if scan and getattr(scan, "doctor", None)
+                    else (doctor.doctor_name if doctor else None)
+                )
+            ),
+            "doctor_license": (
+                getattr(screening.reviewed_by_doctor, "license_id", None)
+                if getattr(screening, "reviewed_by_doctor", None)
+                else (
+                    getattr(scan.doctor, "license_id", None)
+                    if scan and getattr(scan, "doctor", None)
+                    else (doctor.doctor_license if doctor else None)
+                )
+            ),
+            "doctor_signature_data": (
+                getattr(screening.reviewed_by_doctor, "signature_data", None)
+                if getattr(screening, "reviewed_by_doctor", None)
+                else (
+                    getattr(scan.doctor, "signature_data", None)
+                    if scan and getattr(scan, "doctor", None)
+                    else None
+                )
+            ),
             "patient_phone": getattr(screening, "patient_phone", None),
             "patient_email": getattr(screening, "patient_email", None),
             "review_requested": bool(getattr(screening, "review_requested", False)),

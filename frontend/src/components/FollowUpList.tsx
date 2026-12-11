@@ -276,14 +276,31 @@ export const FollowUpList: React.FC<FollowUpListProps> = ({
                           {(item.is_reviewed ||
                             item.visit_status === 'verified' ||
                             (item.scans || []).some((sc) => Boolean(sc.verified_at))) && (
-                            <button
-                              type="button"
-                              onClick={() => openFinalReportForFollowUp(item)}
-                              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/50 text-indigo-100 text-xs font-semibold transition"
-                            >
-                              <FileText className="w-3.5 h-3.5 text-indigo-300" />
-                              <span>Final Report</span>
-                            </button>
+                            <>
+                              {item.phone && (
+                                <PatientContactActions
+                                  mode="diagnostic"
+                                  variant="table-row"
+                                  hideCallButton
+                                  visitId={item.visit_id}
+                                  patientName={item.full_name}
+                                  patientCode={item.patient_code}
+                                  phone={item.phone}
+                                  reportToken={item.report_token}
+                                  whatsAppLabel="Send PDF on WhatsApp"
+                                  recommendedNextStep={item.recommended_action}
+                                  nextFollowupDate={item.next_followup_date}
+                                />
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => openFinalReportForFollowUp(item)}
+                                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/50 text-indigo-100 text-xs font-semibold transition"
+                              >
+                                <FileText className="w-3.5 h-3.5 text-indigo-300" />
+                                <span>Final Report</span>
+                              </button>
+                            </>
                           )}
 
                           <button

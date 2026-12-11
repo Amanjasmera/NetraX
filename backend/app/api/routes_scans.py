@@ -6,6 +6,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import quote
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from sqlalchemy import asc
@@ -13,7 +14,13 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.config import REPORT_DIR
 from app.core.auth import require_doctor
-from app.core.phone_utils import create_public_report_token, verify_public_report_token
+from app.core.phone_utils import (
+    create_public_report_token,
+    format_display_phone,
+    to_whatsapp_digits,
+    verify_public_report_token,
+)
+from app.core.signature_utils import generate_fallback_signature_data_uri
 from app.core.report_generator import PDFReportGenerator
 from app.core.triage import get_triage_info
 from app.database import get_db
@@ -32,6 +39,7 @@ from app.models import (
     Visit,
     VisitReminderUpdatePayload,
     VisitSendReportPayload,
+    VisitSendWhatsAppPayload,
 )
 from app.services.active_learning import DEFAULT_DATASET_VERSION_TAG
 from app.services.screening_service import ScreeningService
@@ -224,9 +232,11 @@ def verify_retinal_scan(
     else:
         visit.priority_level = "normal"
 
-    # 3. Synchronize paired Screening + DoctorReview + ActiveLearningLog
+    # Ensure doctor has a persisted PNG signature before generating signed PDFs
     doc_name = current_user.full_name or current_user.username or "Doctor"
     doc_license = current_user.license_id or "MCI-CLINICAL"
+    if not getattr(current_user, "signature_data", None):
+        current_user.signature_data = generate_fallback_signature_data_uri(doc_name)
     target_review_status = payload.review_status or (
         "URGENT_FOLLOWUP" if effective_grade >= 3 else "REVIEWED"
     )
@@ -607,6 +617,189 @@ def send_visit_report_email(
         "summary_text": summary_text,
         "report_url": report_url,
         "mailto_url": mailto_url,
+    }
+
+
+@router.post(
+    "/visits/{visit_id}/send-whatsapp",
+    summary="Send Signed Clinic PDF Directly via WhatsApp Cloud API (or Instant Client Handoff)",
+)
+def send_visit_report_whatsapp(
+    visit_id: int,
+    request: Request,
+    payload: Optional[VisitSendWhatsAppPayload] = None,
+    current_user: User = Depends(require_doctor),
+    db: Session = Depends(get_db),
+):
+    visit = (
+        db.query(Visit)
+        .options(
+            joinedload(Visit.patient),
+            joinedload(Visit.retinal_scans).joinedload(RetinalScan.screening),
+            joinedload(Visit.screenings),
+        )
+        .filter(Visit.id == visit_id)
+        .first()
+    )
+    if not visit:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Visit {visit_id} not found.",
+        )
+
+    # Ensure clinician signature PNG is populated before rendering signed PDF
+    doc_name = current_user.full_name or current_user.username or "Ophthalmologist"
+    if not getattr(current_user, "signature_data", None):
+        current_user.signature_data = generate_fallback_signature_data_uri(doc_name)
+        db.commit()
+
+    patient_name = visit.patient.full_name if visit.patient else "Patient"
+    patient_code = (
+        visit.patient.patient_code
+        if visit.patient and visit.patient.patient_code
+        else f"Visit_{visit.id}"
+    )
+    safe_code = re.sub(r"[^A-Za-z0-9_-]+", "_", patient_code).strip("_") or f"Visit_{visit.id}"
+    public_filename = f"NETRA_X_Report_{safe_code}.pdf"
+    storage_filename = f"NETRA_X_Visit_{visit.id}_Report.pdf"
+
+    pdf_path = Path(
+        PDFReportGenerator.generate_visit_report(
+            visit_id=visit.id,
+            output_filename=storage_filename,
+            db=db,
+        )
+    )
+    pdf_bytes = pdf_path.read_bytes()
+
+    raw_phone = (
+        payload.phone_number
+        if payload and payload.phone_number and payload.phone_number.strip()
+        else (
+            (visit.patient.phone if visit.patient else None)
+            or next((s.patient_phone for s in (visit.screenings or []) if s.patient_phone), None)
+        )
+    )
+    wa_digits = to_whatsapp_digits(raw_phone)
+    display_phone = format_display_phone(raw_phone) or (f"+{wa_digits}" if wa_digits else "")
+
+    followup_str = (
+        visit.next_followup_date.isoformat()
+        if visit.next_followup_date
+        else "As clinically advised"
+    )
+    scans_sorted = sorted(
+        list(visit.retinal_scans or []),
+        key=lambda sc: (0 if str(sc.eye_side).upper() == "OD" else 1, sc.id),
+    )
+    eye_lines = []
+    rec_steps = []
+    for sc in scans_sorted:
+        grade_val = (
+            sc.doctor_override_grade
+            if sc.doctor_override_grade is not None
+            else (sc.predicted_grade if sc.predicted_grade is not None else sc.ai_icdr_grade)
+        )
+        q_status = str(sc.quality_status or "PASS").upper()
+        if q_status != "PASS":
+            eye_lines.append(f"{sc.eye_side}: Retake Required ({q_status})")
+        else:
+            triage_info = get_triage_info(grade_val)
+            line = f"{sc.eye_side}: Grade {grade_val} ({triage_info['title_en']})"
+            if sc.recommended_action:
+                line += f" ({sc.recommended_action})"
+                rec_steps.append(sc.recommended_action)
+            eye_lines.append(line)
+
+    token = create_public_report_token(visit.id)
+    public_path = f"/api/public/reports/{visit.id}?token={token}"
+    public_base = os.environ.get("PUBLIC_BACKEND_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    report_pdf_url = f"{public_base}{public_path}"
+
+    caption_parts = [
+        f"*NETRA X Retina Clinic — Signed Diagnostic Report*",
+        f"Reviewing Doctor: {doc_name}",
+        f"Patient: {patient_name} ({patient_code})",
+        *(eye_lines or ["Retinal Screening Evaluation Completed"]),
+        f"Recommended Next Step: {rec_steps[-1]}" if rec_steps else "",
+        f"Next Follow-Up Date: {followup_str}",
+        f"Signed PDF Report: {report_pdf_url}",
+    ]
+    handoff_message = "\n".join(p for p in caption_parts if p)
+
+    wa_token = os.environ.get("WHATSAPP_ACCESS_TOKEN", "").strip()
+    wa_phone_id = os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+
+    if wa_token and wa_phone_id:
+        if not wa_digits:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Patient WhatsApp phone number is required to send PDF via WhatsApp Cloud API.",
+            )
+        auth_headers = {"Authorization": f"Bearer {wa_token}"}
+        media_url = f"https://graph.facebook.com/v20.0/{wa_phone_id}/media"
+        messages_url = f"https://graph.facebook.com/v20.0/{wa_phone_id}/messages"
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                media_resp = client.post(
+                    media_url,
+                    headers=auth_headers,
+                    data={"messaging_product": "whatsapp", "type": "application/pdf"},
+                    files={"file": (public_filename, pdf_bytes, "application/pdf")},
+                )
+                media_resp.raise_for_status()
+                media_id = media_resp.json().get("id")
+                if not media_id:
+                    raise RuntimeError("WhatsApp Media API response did not include media id.")
+
+                msg_payload = {
+                    "messaging_product": "whatsapp",
+                    "to": wa_digits,
+                    "type": "document",
+                    "document": {
+                        "id": media_id,
+                        "filename": public_filename,
+                        "caption": f"NETRA X Retina Clinic signed report for {patient_name} ({patient_code}). Next follow-up: {followup_str}.",
+                    },
+                }
+                msg_resp = client.post(
+                    messages_url,
+                    headers={**auth_headers, "Content-Type": "application/json"},
+                    json=msg_payload,
+                )
+                msg_resp.raise_for_status()
+                msg_data = msg_resp.json()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"WhatsApp Cloud API delivery failed: {exc}",
+            )
+
+        msg_ids = [m.get("id") for m in (msg_data.get("messages") or []) if isinstance(m, dict)]
+        return {
+            "status": "sent_via_api",
+            "whatsapp_number": wa_digits,
+            "display_phone": display_phone,
+            "media_id": media_id,
+            "message_id": msg_ids[0] if msg_ids else None,
+            "filename": public_filename,
+            "report_pdf_url": report_pdf_url,
+            "public_path": public_path,
+            "report_token": token,
+            "message": f"Signed PDF Sent Directly to Patient's WhatsApp ({display_phone})",
+        }
+
+    return {
+        "status": "client_handoff",
+        "whatsapp_number": wa_digits,
+        "display_phone": display_phone,
+        "report_pdf_url": report_pdf_url,
+        "public_path": public_path,
+        "report_token": token,
+        "filename": public_filename,
+        "message": handoff_message,
     }
 
 

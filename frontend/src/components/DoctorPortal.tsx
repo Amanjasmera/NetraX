@@ -20,6 +20,7 @@ import {
   ArrowRight,
   ChevronRight,
   Microscope,
+  PenTool,
 } from 'lucide-react';
 import {
   DoctorStats,
@@ -47,6 +48,10 @@ import {
   FinalReportVisitContext,
 } from './FinalReportModal';
 import { PatientContactActions } from './PatientContactActions';
+import {
+  DoctorSignatureModal,
+  ensureDoctorSignatureSaved,
+} from './DoctorSignatureModal';
 
 interface DoctorPortalProps {
   activeSection?: 'queue' | 'machine-capture';
@@ -56,6 +61,8 @@ interface DoctorPortalProps {
   onOpenLoginModal?: () => void;
   isActive?: boolean;
   refreshTrigger?: number;
+  currentUserProp?: UserProfile | null;
+  onUserUpdated?: (user: UserProfile) => void;
 }
 
 interface GroupedVisitCase extends DoctorQueueItem {
@@ -276,10 +283,28 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   onOpenLoginModal,
   isActive = true,
   refreshTrigger = 0,
+  currentUserProp,
+  onUserUpdated,
 }) => {
   const currentRole = (getUserRole() || '').toLowerCase();
-  const currentUser: UserProfile | null = getStoredUser();
+  const [localCurrentUser, setLocalCurrentUser] = useState<UserProfile | null>(
+    () => currentUserProp ?? getStoredUser()
+  );
+  const currentUser = currentUserProp ?? localCurrentUser;
   const isDoctor = ['doctor', 'clinician', 'admin'].includes(currentRole);
+
+  useEffect(() => {
+    if (currentUserProp) {
+      setLocalCurrentUser(currentUserProp);
+    }
+  }, [currentUserProp]);
+
+  const handleUserProfileUpdated = (updated: UserProfile) => {
+    setLocalCurrentUser(updated);
+    onUserUpdated?.(updated);
+  };
+
+  const [isSignatureModalOpen, setIsSignatureModalOpen] = useState<boolean>(false);
 
   // KPI & Queue Data State
   const [stats, setStats] = useState<DoctorStats>({
@@ -690,6 +715,9 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       const finalGrade = decisionMode === 'override' ? confirmedGrade : baseGrade;
       const targetScanId = activeScan?.scan_id ?? selectedCase.scan_id;
 
+      // Auto-generate and save a calligraphic doctor signature PNG if none saved yet
+      await ensureDoctorSignatureSaved(currentUser, handleUserProfileUpdated);
+
       let updatedReviewedAt = new Date().toISOString();
 
       if (targetScanId) {
@@ -788,17 +816,32 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
     return (
       <div className="w-full max-w-[1520px] mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4 animate-fade-in">
         {/* Clean Minimal Page Header */}
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-400 flex items-center justify-center shrink-0">
-            <Stethoscope className="w-4 h-4" />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-400 flex items-center justify-center shrink-0">
+              <Stethoscope className="w-4 h-4" />
+            </div>
+            <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
+              Doctor Cabin — Patient Queue
+            </h1>
+            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-300 border border-teal-500/30 whitespace-nowrap">
+              {formatDoctorHeaderName(currentUser?.full_name)}
+              {currentUser?.license_id ? ` • ${currentUser.license_id}` : ''}
+            </span>
           </div>
-          <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
-            Doctor Cabin — Patient Queue
-          </h1>
-          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-300 border border-teal-500/30 whitespace-nowrap">
-            {formatDoctorHeaderName(currentUser?.full_name)}
-            {currentUser?.license_id ? ` • ${currentUser.license_id}` : ''}
-          </span>
+
+          <button
+            type="button"
+            onClick={() => setIsSignatureModalOpen(true)}
+            className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition ${
+              currentUser?.signature_data
+                ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-200'
+                : 'bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/40 text-sky-200'
+            }`}
+          >
+            <PenTool className="w-3.5 h-3.5" />
+            <span>{currentUser?.signature_data ? 'Manage Signature ✓' : 'Manage Signature'}</span>
+          </button>
         </div>
 
         {/* Unified Single-Row Control Bar: Filter Tabs with Live Counts + Search + Stage + Refresh */}
@@ -1094,6 +1137,13 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
             </div>
           )}
         </div>
+
+        <DoctorSignatureModal
+          isOpen={isSignatureModalOpen}
+          currentUser={currentUser}
+          onClose={() => setIsSignatureModalOpen(false)}
+          onSignatureSaved={handleUserProfileUpdated}
+        />
       </div>
     );
   }
@@ -1949,26 +1999,36 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                       inspectAiGrade}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDoctorSuggestion(
-                      activeScan?.doctor_notes || selectedCase.doctor_suggestion || ''
-                    );
-                    setRecommendedAction(
-                      activeScan?.recommended_action ||
-                        selectedCase.recommended_action ||
-                        PRESET_CLINICAL_ACTIONS[0].label
-                    );
-                    setNextFollowupDate(
-                      selectedCase.next_followup_date || computeFollowUpIsoDate(6)
-                    );
-                    setIsEditingReview(true);
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-emerald-400/35 text-xs font-semibold text-emerald-200 transition"
-                >
-                  Edit Verification
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsSignatureModalOpen(true)}
+                    className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-sky-400/35 text-xs font-semibold text-sky-200 inline-flex items-center space-x-1.5 transition"
+                  >
+                    <PenTool className="w-3.5 h-3.5 text-sky-300" />
+                    <span>{currentUser?.signature_data ? 'Manage Signature ✓' : 'Manage Signature'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDoctorSuggestion(
+                        activeScan?.doctor_notes || selectedCase.doctor_suggestion || ''
+                      );
+                      setRecommendedAction(
+                        activeScan?.recommended_action ||
+                          selectedCase.recommended_action ||
+                          PRESET_CLINICAL_ACTIONS[0].label
+                      );
+                      setNextFollowupDate(
+                        selectedCase.next_followup_date || computeFollowUpIsoDate(6)
+                      );
+                      setIsEditingReview(true);
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-emerald-400/35 text-xs font-semibold text-emerald-200 transition"
+                  >
+                    Edit Verification
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
@@ -2061,15 +2121,29 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                     Clinician Verification &amp; Next-Step Plan ({targetEyeCode})
                   </h2>
                 </div>
-                {isEditingReview && (
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setIsEditingReview(false)}
-                    className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-300"
+                    onClick={() => setIsSignatureModalOpen(true)}
+                    className={`px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center space-x-1.5 transition ${
+                      currentUser?.signature_data
+                        ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-200'
+                        : 'bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/40 text-sky-200'
+                    }`}
                   >
-                    Cancel
+                    <PenTool className="w-3.5 h-3.5" />
+                    <span>{currentUser?.signature_data ? 'Manage Signature ✓' : 'Manage Signature'}</span>
                   </button>
-                )}
+                  {isEditingReview && (
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingReview(false)}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-300"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
               </div>
 
               {reviewFormError && (
@@ -2242,6 +2316,13 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
           }}
         />
       )}
+
+      <DoctorSignatureModal
+        isOpen={isSignatureModalOpen}
+        currentUser={currentUser}
+        onClose={() => setIsSignatureModalOpen(false)}
+        onSignatureSaved={handleUserProfileUpdated}
+      />
     </div>
   );
 };

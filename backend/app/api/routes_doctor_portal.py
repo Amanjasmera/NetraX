@@ -20,6 +20,11 @@ from app.ml.clinical_llm import parse_stored_clinical_summary
 from app.models import Screening, Patient, Visit, RetinalScan, DoctorReview, User, ClinicDevice
 from app.core.auth import require_doctor, get_optional_current_user
 from app.core.phone_utils import create_public_report_token
+from app.core.signature_utils import (
+    generate_fallback_signature_data_uri,
+    validate_signature_data_uri,
+)
+from app.models import DoctorSignatureUpdatePayload, UserResponse
 from app.schemas import (
     DoctorStatsResponse,
     DoctorQueueItem,
@@ -420,9 +425,11 @@ def submit_doctor_portal_review(
     screening.doctor_notes = payload.doctor_suggestion
     screening.requires_manual_doctor_review = False
 
-    # Update or create DoctorReview record
+    # Ensure verifying clinician always has a persisted signature image for clinic PDFs
     doc_name = current_user.full_name or current_user.username or "Doctor"
     doc_license = current_user.license_id or "MCI-CLINICAL"
+    if not getattr(current_user, "signature_data", None):
+        current_user.signature_data = generate_fallback_signature_data_uri(doc_name)
     effective_grade = screening.doctor_final_grade if screening.doctor_final_grade is not None else (screening.icdr_grade or 0)
 
     review = db.query(DoctorReview).filter(DoctorReview.screening_id == target_record_id).first()
@@ -477,8 +484,38 @@ def submit_doctor_portal_review(
         "ai_overridden": screening.ai_overridden,
         "reviewed_by_doctor_name": doc_name,
         "doctor_license": doc_license,
+        "doctor_signature_data": current_user.signature_data,
         "reviewed_at": now_utc.isoformat(),
         "screening": screening_dict
+    }
+
+
+@router.put("/signature", summary="Save Authenticated Doctor Digital Signature (Transparent PNG)")
+def update_doctor_signature(
+    payload: DoctorSignatureUpdatePayload,
+    current_user: User = Depends(require_doctor),
+    db: Session = Depends(get_db),
+):
+    """
+    Validates and persists the doctor's signature PNG (`data:image/png;base64,...`)
+    on their PostgreSQL `users.signature_data` column for clinic PDF embedding.
+    """
+    try:
+        clean_uri = validate_signature_data_uri(payload.signature_data)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT if hasattr(status, "HTTP_422_UNPROCESSABLE_CONTENT") else status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        )
+
+    current_user.signature_data = clean_uri
+    db.commit()
+    db.refresh(current_user)
+    user_resp = UserResponse.model_validate(current_user) if hasattr(UserResponse, "model_validate") else UserResponse.from_orm(current_user)
+    return {
+        "status": "success",
+        "signature_data": current_user.signature_data,
+        "user": user_resp,
     }
 
 

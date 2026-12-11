@@ -10,16 +10,23 @@ import {
   Loader2,
   Eye,
   Send,
+  PenTool,
 } from 'lucide-react';
+import { UserProfile } from '../types';
 import {
   fetchScreeningReportPdfBlob,
   fetchVisitPublicReportLink,
   fetchVisitReportPdfBlob,
+  getStoredUser,
   sendVisitReportEmail,
   verifyRetinalScan,
 } from '../services/api';
 import { buildPublicSignedReportUrl } from '../utils/phoneUtils';
 import { PatientContactActions } from './PatientContactActions';
+import {
+  DoctorSignatureModal,
+  ensureDoctorSignatureSaved,
+} from './DoctorSignatureModal';
 
 export interface FinalReportEditableScan {
   scan_id: number;
@@ -122,6 +129,8 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
   const [sendNotice, setSendNotice] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(
     null
   );
+  const [doctorUser, setDoctorUser] = useState<UserProfile | null>(() => getStoredUser());
+  const [isSignatureModalOpen, setIsSignatureModalOpen] = useState<boolean>(false);
 
   // Sync quick-edit fields whenever switching OD/OS scan or opening
   useEffect(() => {
@@ -203,6 +212,7 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
     try {
       setSavingEdit(true);
       setEditNotice(null);
+      await ensureDoctorSignatureSaved(doctorUser, setDoctorUser);
       const reviewStatus = verifiedGrade >= 3 ? 'URGENT_FOLLOWUP' : 'REVIEWED';
 
       const res = await verifyRetinalScan(activeScan.scan_id, {
@@ -419,13 +429,24 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
           <div className="lg:w-[30%] w-full flex-1 lg:h-full overflow-y-auto p-4 sm:p-5 space-y-5 bg-[#0b1324]">
             {/* Section 1: Quick Edit */}
             <form onSubmit={handleSaveAndRefreshPdf} className="space-y-3.5 pb-5 border-b border-white/10">
-              <div>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-sky-300">
-                  Need Changes? Edit Before Sending
-                </h3>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Updates PostgreSQL verification &amp; refreshes the live PDF preview.
-                </p>
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-sky-300">
+                    Need Changes? Edit Before Sending
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Updates PostgreSQL verification &amp; refreshes the live PDF preview.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsSignatureModalOpen(true)}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-sky-400/40 text-[11px] font-semibold text-sky-200 inline-flex items-center space-x-1 transition"
+                  title="Draw, type, or upload digital signature"
+                >
+                  <PenTool className="w-3 h-3 text-sky-300" />
+                  <span>{doctorUser?.signature_data ? 'Edit Signature' : 'Add Signature'}</span>
+                </button>
               </div>
 
               {localScans.length > 1 && (
@@ -619,7 +640,7 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
                   recommendedNextStep={recommendedAction}
                   nextFollowupDate={followupDate}
                   getPdfBlob={async () => pdfBlobRef.current}
-                  whatsAppLabel="Send via WhatsApp"
+                  whatsAppLabel="Send PDF on WhatsApp"
                   onStatusNotice={setSendNotice}
                 />
               </div>
@@ -679,6 +700,16 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
           </div>
         </div>
       </div>
+
+      <DoctorSignatureModal
+        isOpen={isSignatureModalOpen}
+        currentUser={doctorUser}
+        onClose={() => setIsSignatureModalOpen(false)}
+        onSignatureSaved={async (updatedUser) => {
+          setDoctorUser(updatedUser);
+          await loadPdfIntoMemory();
+        }}
+      />
     </div>
   );
 };

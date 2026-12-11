@@ -138,6 +138,8 @@ def _ensure_postgres_columns_and_views() -> None:
                     conn.execute(text("UPDATE users SET password_hash = hashed_password WHERE password_hash IS NULL"))
             if "license_id" not in user_cols:
                 conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS license_id VARCHAR(60)"))
+            if "signature_data" not in user_cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS signature_data TEXT"))
 
         if "patients" in tables:
             patient_cols = {col["name"] for col in inspector.get_columns("patients")}
@@ -223,6 +225,8 @@ def _ensure_sqlite_columns_and_views() -> None:
                 conn.execute(text("UPDATE users SET password_hash = hashed_password WHERE password_hash IS NULL"))
         if "license_id" not in user_cols and user_cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN license_id VARCHAR(60)"))
+        if "signature_data" not in user_cols and user_cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN signature_data TEXT"))
 
         patient_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(patients)")).fetchall()}
         sqlite_patient_additions = {

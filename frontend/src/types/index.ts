@@ -240,6 +240,7 @@ export interface UserProfile {
   role: string;
   license_id?: string;
   license_number?: string;
+  signature_data?: string | null;
 }
 
 export interface UserProfileUpdateRequest {
@@ -462,6 +463,19 @@ export interface SendVisitReportResponse {
   summary_text: string;
   report_url?: string | null;
   mailto_url?: string | null;
+}
+
+export interface SendWhatsAppReportResponse {
+  status: 'sent_via_api' | 'client_handoff' | string;
+  whatsapp_number?: string;
+  display_phone?: string;
+  media_id?: string | null;
+  message_id?: string | null;
+  report_pdf_url?: string | null;
+  public_path?: string | null;
+  report_token?: string | null;
+  filename?: string | null;
+  message: string;
 }
 
 export interface PatientHistoryScanItem {

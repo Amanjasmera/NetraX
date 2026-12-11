@@ -9,12 +9,130 @@ from xml.sax.saxutils import escape
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.utils import ImageReader
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image, KeepTogether, HRFlowable
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image, KeepTogether, HRFlowable, Flowable
 )
 
 from app.config import REPORT_DIR, UPLOAD_DIR, DATA_DIR, BASE_DIR
+from app.core.signature_utils import decode_signature_bytes, generate_fallback_signature_data_uri
 from app.core.triage import get_triage_info, get_iqa_rejection_triage
+
+
+class _DoctorSignatureSignOffFlowable(Flowable):
+    """
+    Renders Page 2 Doctor Signature PNG (decoded via ImageReader(io.BytesIO(...)))
+    directly above the `Signature:` line alongside a vector verification stamp.
+    """
+
+    def __init__(
+        self,
+        doctor_name: str,
+        doctor_license: str,
+        verified_timestamp: str,
+        clinic_date: str,
+        is_signed: bool,
+        signature_png_bytes: Optional[bytes] = None,
+        width: float = 548.0,
+        height: float = 92.0,
+    ):
+        super().__init__()
+        self.doctor_name = str(doctor_name or "Clinician")
+        self.doctor_license = str(doctor_license or "MCI-VERIFIED")
+        self.verified_timestamp = str(verified_timestamp or "Pending")
+        self.clinic_date = str(clinic_date or "")
+        self.is_signed = bool(is_signed)
+        self.signature_png_bytes = signature_png_bytes
+        self.width = float(width)
+        self.height = float(height)
+
+    def wrap(self, availWidth, availHeight):
+        return (self.width, self.height)
+
+    def draw(self):
+        c = self.canv
+        c.saveState()
+
+        # Left Panel: Signature Image + Baseline + Doctor Caption
+        left_w = 330.0
+        h = self.height
+        c.setFillColor(colors.HexColor("#F8FAFC"))
+        c.setStrokeColor(colors.HexColor("#0D9488") if self.is_signed else colors.HexColor("#CBD5E1"))
+        c.setLineWidth(0.75)
+        c.roundRect(0, 0, left_w, h, 4, stroke=1, fill=1)
+
+        c.setFillColor(colors.HexColor("#475569"))
+        c.setFont("Helvetica-Bold", 7.5)
+        c.drawString(12, h - 13, "Authorized Clinician Signature:")
+
+        if self.signature_png_bytes:
+            try:
+                img_reader = ImageReader(io.BytesIO(self.signature_png_bytes))
+                c.drawImage(
+                    img_reader,
+                    14,
+                    26,
+                    width=175,
+                    height=44,
+                    mask="auto",
+                    preserveAspectRatio=True,
+                    anchor="sw",
+                )
+            except Exception:
+                pass
+
+        c.setStrokeColor(colors.HexColor("#64748B"))
+        c.setLineWidth(0.7)
+        c.line(12, 24, left_w - 14, 24)
+
+        c.setFillColor(colors.HexColor("#0F172A"))
+        c.setFont("Helvetica-Bold", 7.5)
+        c.drawString(12, 11, "Clinician Name:")
+        c.setFont("Helvetica", 7.5)
+        c.drawString(80, 11, self.doctor_name[:30])
+        if self.clinic_date:
+            c.drawRightString(left_w - 12, 11, f"Date: {self.clinic_date}")
+
+        # Right Panel: Clean Vector Verification Stamp
+        stamp_x = 340.0
+        stamp_w = self.width - stamp_x
+        accent = colors.HexColor("#059669") if self.is_signed else colors.HexColor("#D97706")
+        bg_tint = colors.HexColor("#ECFDF5") if self.is_signed else colors.HexColor("#FFFBEB")
+
+        c.setFillColor(bg_tint)
+        c.setStrokeColor(accent)
+        c.setLineWidth(1.3)
+        c.roundRect(stamp_x, 0, stamp_w, h, 5, stroke=1, fill=1)
+
+        c.setLineWidth(0.5)
+        c.roundRect(stamp_x + 3.5, 3.5, stamp_w - 7.0, h - 7.0, 3.5, stroke=1, fill=0)
+
+        # Vector checkmark badge icon
+        cx = stamp_x + 20.0
+        cy = h - 21.0
+        c.setFillColor(accent)
+        c.circle(cx, cy, 8.5, stroke=0, fill=1)
+        c.setStrokeColor(colors.white)
+        c.setLineWidth(1.6)
+        c.line(cx - 4.0, cy - 0.5, cx - 1.2, cy - 3.4)
+        c.line(cx - 1.2, cy - 3.4, cx + 4.4, cy + 3.2)
+
+        c.setFillColor(accent)
+        c.setFont("Helvetica-Bold", 9.0)
+        c.drawString(stamp_x + 34, h - 24.5, "VERIFIED & SIGNED" if self.is_signed else "PENDING VERIFICATION")
+
+        c.setFillColor(colors.HexColor("#0F172A"))
+        c.setFont("Helvetica-Bold", 7.5)
+        c.drawString(stamp_x + 12, h - 43, f"Doctor: {self.doctor_name[:30]}")
+        c.setFont("Helvetica", 7.3)
+        c.setFillColor(colors.HexColor("#334155"))
+        c.drawString(stamp_x + 12, h - 56, f"License / MCI ID: {self.doctor_license[:26]}")
+        c.drawString(stamp_x + 12, h - 69, f"Timestamp: {self.verified_timestamp[:28]}")
+        c.setFont("Helvetica-Oblique", 6.5)
+        c.setFillColor(colors.HexColor("#64748B"))
+        c.drawString(stamp_x + 12, h - 81, "NETRA X Tele-Ophthalmology Digital Audit")
+
+        c.restoreState()
 
 
 def _format_pdf_text(text: Any) -> str:
@@ -714,7 +832,26 @@ class PDFReportGenerator:
         # 8. CLINICIAN TELE-OPHTHALMOLOGY REVIEW & VERIFIED DIGITAL STAMP
         # =====================================================================
         doctor = screening_data.get("doctor_review")
-        doc_name = screening_data.get("reviewed_by_doctor_name") or (doctor.get("doctor_name") if doctor else "Awaiting Clinician Review")
+        doc_name = screening_data.get("reviewed_by_doctor_name") or (doctor.get("doctor_name") if doctor else None) or "Awaiting Clinician Review"
+        doc_license = screening_data.get("doctor_license") or (doctor.get("doctor_license") if doctor else None) or "MCI-CLINICAL"
+        doc_signature_data = screening_data.get("doctor_signature_data")
+
+        if db is not None and not doc_signature_data:
+            try:
+                from app.models import User as UserORM
+                doc_user = None
+                verified_scan_with_doc = next((sc for sc in visit_scans_rows if sc.doctor_id), None)
+                if verified_scan_with_doc and verified_scan_with_doc.doctor:
+                    doc_user = verified_scan_with_doc.doctor
+                elif screening_data.get("reviewed_by_doctor_id"):
+                    doc_user = db.query(UserORM).filter(UserORM.id == int(screening_data["reviewed_by_doctor_id"])).first()
+                if doc_user:
+                    doc_name = doc_user.full_name or doc_user.username or doc_name
+                    doc_license = getattr(doc_user, "license_id", None) or getattr(doc_user, "license_number", None) or doc_license
+                    doc_signature_data = getattr(doc_user, "signature_data", None)
+            except Exception:
+                pass
+
         doc_notes = screening_data.get("doctor_suggestion") or (doctor.get("clinical_notes") if doctor else "Pending ophthalmologist review.")
         
         final_grade_val = screening_data.get("doctor_final_grade")
@@ -850,34 +987,43 @@ class PDFReportGenerator:
             elements.append(eyes_table)
             elements.append(Spacer(1, 6))
 
+        is_verified_signed = stamp_status == "VERIFIED & SIGNED"
+        if is_verified_signed and not doc_signature_data:
+            doc_signature_data = generate_fallback_signature_data_uri(doc_name)
+        sig_png_bytes = decode_signature_bytes(doc_signature_data) if is_verified_signed else None
+
         doc_table = Table([
             [
                 Paragraph(f"<b>Reviewing Clinician:</b> {escape(str(doc_name))}", summary_body_style),
                 Paragraph(f"<b>Doctor Confirmed Grade:</b> {doc_grade}", summary_body_style),
-                Paragraph(f"<b>Digital Stamp:</b> <font color='{'#059669' if stamp_status == 'VERIFIED & SIGNED' else '#D97706'}'><b>[{stamp_status}]</b></font>", summary_body_style)
+                Paragraph(f"<b>Digital Stamp:</b> <font color='{'#059669' if is_verified_signed else '#D97706'}'><b>[{stamp_status}]</b></font>", summary_body_style)
             ],
             [
                 Paragraph(f"<b>Doctor Clinical Notes:</b> {_format_pdf_text(doc_notes)}", summary_body_style),
                 Paragraph(f"<b>Recommended Procedure / Action:</b> {_format_pdf_text(recommended_action_txt)}", summary_body_style),
                 Paragraph(f"<b>Next Follow-Up Date:</b> {escape(str(followup_txt))}<br/><b>Verified At:</b> {escape(str(reviewed_time_str))}", summary_body_style)
             ],
-            [
-                Paragraph(f"<b>Clinician Name:</b> {escape(str(doc_name))}", summary_body_style),
-                Paragraph("<b>Signature:</b> _________________________________", summary_body_style),
-                Paragraph(f"<b>Clinic Date:</b> {escape(str(visit_date_str))}", summary_body_style)
-            ]
         ], colWidths=[198, 195, 155])
         doc_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
-            ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor("#0D9488") if stamp_status == "VERIFIED & SIGNED" else colors.HexColor("#CBD5E1")),
+            ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor("#0D9488") if is_verified_signed else colors.HexColor("#CBD5E1")),
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ('TOPPADDING', (0, 0), (-1, -1), 5),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
             ('LEFTPADDING', (0, 0), (-1, -1), 6),
             ('RIGHTPADDING', (0, 0), (-1, -1), 6),
         ]))
-        elements.append(doc_table)
-        elements.append(Spacer(1, 6))
+        sig_block = _DoctorSignatureSignOffFlowable(
+            doctor_name=str(doc_name),
+            doctor_license=str(doc_license),
+            verified_timestamp=str(reviewed_time_str),
+            clinic_date=str(visit_date_str),
+            is_signed=is_verified_signed,
+            signature_png_bytes=sig_png_bytes,
+            width=548.0,
+            height=92.0,
+        )
+        elements.append(KeepTogether([doc_table, Spacer(1, 6), sig_block, Spacer(1, 6)]))
 
         # =====================================================================
         # 9. REGULATORY DISCLAIMER

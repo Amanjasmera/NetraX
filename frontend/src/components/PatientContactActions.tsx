@@ -17,7 +17,11 @@ import {
   normalizeToE164,
   toWhatsAppDigits,
 } from '../utils/phoneUtils';
-import { fetchVisitPublicReportLink, fetchVisitReportPdfBlob } from '../services/api';
+import {
+  fetchVisitPublicReportLink,
+  fetchVisitReportPdfBlob,
+  sendVisitReportWhatsApp,
+} from '../services/api';
 
 export interface ContactNotice {
   type: 'success' | 'info' | 'error';
@@ -73,6 +77,18 @@ export const PatientContactActions: React.FC<PatientContactActionsProps> = ({
   const [waBusy, setWaBusy] = useState(false);
   const [offerMarkReminded, setOfferMarkReminded] = useState(false);
   const [markingReminded, setMarkingReminded] = useState(false);
+  const [inlineToast, setInlineToast] = useState<ContactNotice | null>(null);
+
+  const emitNotice = (notice: ContactNotice) => {
+    if (onStatusNotice) {
+      onStatusNotice(notice);
+    } else {
+      setInlineToast(notice);
+      window.setTimeout(() => {
+        setInlineToast((prev) => (prev === notice ? null : prev));
+      }, 4500);
+    }
+  };
 
   const e164Phone = normalizeToE164(phone);
   const displayPhone = formatDisplayPhone(phone) || e164Phone;
@@ -185,47 +201,84 @@ export const PatientContactActions: React.FC<PatientContactActionsProps> = ({
     setWaBusy(true);
     try {
       if (mode === 'diagnostic') {
-        const signedUrl = await resolveSignedReportUrl();
-        const messageText = buildDiagnosticWhatsAppMessage(signedUrl);
+        // 1. Call POST /api/visits/{visitId}/send-whatsapp when a visitId exists
+        if (visitId) {
+          try {
+            const apiRes = await sendVisitReportWhatsApp(visitId, e164Phone || phone || undefined);
 
-        // Mobile / tablet browsers supporting navigator.canShare({ files }) attach the real PDF directly
-        if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-          let blob: Blob | null = null;
-          if (getPdfBlob) {
-            blob = await getPdfBlob().catch(() => null);
-          } else if (visitId) {
-            blob = await fetchVisitReportPdfBlob(visitId).catch(() => null);
-          }
-          if (blob) {
-            const safeCode = (patientCode || `Visit_${visitId || 'Report'}`).replace(/[^A-Za-z0-9_-]+/g, '_');
-            const pdfFile = new File([blob], `NETRA_X_Report_${safeCode}.pdf`, {
-              type: 'application/pdf',
-            });
-            const canShareFile =
-              typeof navigator.canShare === 'function' && navigator.canShare({ files: [pdfFile] });
-            if (canShareFile) {
-              try {
-                await navigator.share({
-                  files: [pdfFile],
-                  title: `NETRA X Final Report — ${patientName}`,
-                  text: messageText,
-                });
-                onStatusNotice?.({
-                  type: 'success',
-                  text: 'Shared signed PDF report directly via mobile share sheet.',
-                });
-                return;
-              } catch (shareErr: any) {
-                if (shareErr?.name === 'AbortError') return;
-                // Fall back to WhatsApp Web URL below
+            // Mode A: Official WhatsApp Cloud API delivered document directly
+            if (apiRes.status === 'sent_via_api') {
+              emitNotice({
+                type: 'success',
+                text:
+                  apiRes.message ||
+                  `Signed PDF Sent Directly to Patient's WhatsApp (${apiRes.display_phone || displayPhone})`,
+              });
+              return;
+            }
+
+            // Mode B: Zero-config handoff (mobile Web Share file attach -> desktop wa.me + signed PDF link)
+            const origin = typeof window !== 'undefined' ? window.location.origin : '';
+            const directPdfLink = apiRes.public_path
+              ? `${origin}${apiRes.public_path}`
+              : apiRes.report_pdf_url || (await resolveSignedReportUrl());
+            const messageText = buildDiagnosticWhatsAppMessage(directPdfLink);
+            const targetDigits = apiRes.whatsapp_number || waDigits;
+            const filename =
+              apiRes.filename ||
+              `NETRA_X_Report_${(patientCode || `Visit_${visitId}`).replace(/[^A-Za-z0-9_-]+/g, '_')}.pdf`;
+
+            if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+              const blob = getPdfBlob
+                ? await getPdfBlob().catch(() => null)
+                : await fetchVisitReportPdfBlob(visitId).catch(() => null);
+              if (blob) {
+                const signedPdfFile = new File([blob], filename, { type: 'application/pdf' });
+                const canShareFile =
+                  typeof navigator.canShare === 'function' &&
+                  navigator.canShare({ files: [signedPdfFile] });
+                if (canShareFile) {
+                  try {
+                    await navigator.share({
+                      files: [signedPdfFile],
+                      title: `NETRA X Signed Report — ${patientName}`,
+                      text: messageText,
+                    });
+                    emitNotice({
+                      type: 'success',
+                      text: 'Shared signed PDF report directly via mobile share sheet.',
+                    });
+                    return;
+                  } catch (shareErr: any) {
+                    if (shareErr?.name === 'AbortError') return;
+                  }
+                }
               }
             }
+
+            const waBase = targetDigits ? `https://wa.me/${targetDigits}` : 'https://wa.me/';
+            window.open(`${waBase}?text=${encodeURIComponent(messageText)}`, '_blank', 'noopener,noreferrer');
+            emitNotice({
+              type: 'info',
+              text: targetDigits
+                ? `Opened WhatsApp for ${apiRes.display_phone || displayPhone} with direct signed PDF link.`
+                : 'Opened WhatsApp share with direct signed PDF link.',
+            });
+            return;
+          } catch (err: any) {
+            emitNotice({
+              type: 'error',
+              text: err?.message || 'Unable to send WhatsApp PDF report.',
+            });
+            return;
           }
         }
 
+        const signedUrl = await resolveSignedReportUrl();
+        const messageText = buildDiagnosticWhatsAppMessage(signedUrl);
         const waBase = waDigits ? `https://wa.me/${waDigits}` : 'https://wa.me/';
         window.open(`${waBase}?text=${encodeURIComponent(messageText)}`, '_blank', 'noopener,noreferrer');
-        onStatusNotice?.({
+        emitNotice({
           type: 'info',
           text: waDigits
             ? `Opened WhatsApp chat for ${displayPhone} with verified report summary & clickable PDF link.`
@@ -238,7 +291,7 @@ export const PatientContactActions: React.FC<PatientContactActionsProps> = ({
         if (!reminderCalled && onMarkReminded) {
           setOfferMarkReminded(true);
         }
-        onStatusNotice?.({
+        emitNotice({
           type: 'info',
           text: `Opened WhatsApp follow-up reminder for ${patientName} (${displayPhone}).`,
         });
@@ -300,7 +353,7 @@ export const PatientContactActions: React.FC<PatientContactActionsProps> = ({
               <MessageSquare className="w-3.5 h-3.5 shrink-0" />
             )}
             <span>
-              {whatsAppLabel || (mode === 'reminder' ? 'WhatsApp Reminder' : 'WhatsApp')}
+              {whatsAppLabel || (mode === 'reminder' ? 'WhatsApp Reminder' : visitId ? 'Send PDF on WhatsApp' : 'WhatsApp')}
             </span>
           </button>
         )}
@@ -321,6 +374,23 @@ export const PatientContactActions: React.FC<PatientContactActionsProps> = ({
           </button>
         )}
       </div>
+
+      {/* Floating Toast Notification when parent has no dedicated notice banner */}
+      {inlineToast && (
+        <div
+          role="status"
+          className={`fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-[75] px-4 py-2.5 rounded-xl border text-xs font-semibold shadow-2xl flex items-center space-x-2 max-w-md ${
+            inlineToast.type === 'success'
+              ? 'bg-emerald-950/95 border-emerald-400/60 text-emerald-200'
+              : inlineToast.type === 'error'
+              ? 'bg-rose-950/95 border-rose-400/60 text-rose-200'
+              : 'bg-[#0b1324]/95 border-sky-400/50 text-sky-200'
+          }`}
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{inlineToast.text}</span>
+        </div>
+      )}
 
       {/* Compact Desktop + Mobile Call Patient Popover with QR Code */}
       {callPopoverOpen && e164Phone && (

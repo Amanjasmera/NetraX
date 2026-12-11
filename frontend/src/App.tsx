@@ -7,7 +7,7 @@ import { FollowUpList } from './components/FollowUpList';
 import { ReportModal } from './components/ReportModal';
 import { AuthModal } from './components/AuthModal';
 import { ScreeningDetail, UserProfile } from './types';
-import { getStoredUser, clearAuthSession, isDoctorUser, subscribeServerStatus, warmUpClinicServer } from './services/api';
+import { getStoredUser, getCurrentUserProfile, clearAuthSession, isDoctorUser, subscribeServerStatus, warmUpClinicServer } from './services/api';
 import { AlertTriangle, LogIn, Lock, Loader2 } from 'lucide-react';
 
 const initialPatientState: ActivePatientState = {
@@ -119,6 +119,23 @@ export default function App() {
   }, [activePatient]);
 
   const isDoctorAuthenticated = Boolean(currentUser && isDoctorUser(currentUser));
+
+  // Keep doctor profile & digital signature synced with PostgreSQL after page reloads
+  useEffect(() => {
+    if (!isDoctorAuthenticated) return;
+    getCurrentUserProfile()
+      .then((fresh) => {
+        if (fresh && isDoctorUser(fresh)) {
+          setCurrentUser(fresh);
+          try {
+            localStorage.setItem('netra_user', JSON.stringify(fresh));
+          } catch {
+            // Ignore storage issues
+          }
+        }
+      })
+      .catch(() => {});
+  }, [isDoctorAuthenticated]);
 
   const syncIframeAuth = (user: UserProfile | null) => {
     try {
@@ -366,6 +383,8 @@ export default function App() {
               <DoctorPortal
                 isActive={isDoctorCabinView}
                 refreshTrigger={clinicRefreshToken}
+                currentUserProp={currentUser}
+                onUserUpdated={(updated) => setCurrentUser(updated)}
                 onPendingCountChange={(count) => setDoctorPendingCount(count)}
                 onNavigateHome={() => handleTabChange('intake')}
                 onOpenLoginModal={() => {

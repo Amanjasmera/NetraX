@@ -18,7 +18,8 @@ import {
   FollowUpItem,
   FollowUpWindow,
   PatientHistoryResponse,
-  SendVisitReportResponse
+  SendVisitReportResponse,
+  SendWhatsAppReportResponse
 } from '../types';
 
 const useSameOrigin = (import.meta.env.VITE_SAME_ORIGIN || '').trim().toLowerCase() === 'true';
@@ -236,6 +237,18 @@ export function setAuthSession(token: string, user: UserProfile, role: string) {
     localStorage.setItem('netra_user', JSON.stringify(user));
   } catch (e) {
     console.error('Failed to save auth session:', e);
+  }
+}
+
+export function updateStoredUser(patch: Partial<UserProfile>): UserProfile | null {
+  try {
+    const existing = getStoredUser();
+    if (!existing) return null;
+    const merged = { ...existing, ...patch };
+    localStorage.setItem('netra_user', JSON.stringify(merged));
+    return merged;
+  } catch {
+    return null;
   }
 }
 
@@ -615,6 +628,45 @@ export async function sendVisitReportEmail(
     throw new Error(await readApiErrorDetail(res, 'Failed to send clinical report email.'));
   }
   return res.json();
+}
+
+export async function sendVisitReportWhatsApp(
+  visitId: number,
+  phoneNumber?: string | null
+): Promise<SendWhatsAppReportResponse> {
+  const res = await safeFetch(`${API_ROOT}/visits/${visitId}/send-whatsapp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getAuthHeaders(),
+    },
+    body: JSON.stringify(phoneNumber ? { phone_number: phoneNumber } : {}),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiErrorDetail(res, 'Failed to prepare WhatsApp PDF report delivery.'));
+  }
+  return res.json();
+}
+
+export async function saveDoctorSignature(
+  signatureData: string
+): Promise<{ status: string; signature_data: string; user: UserProfile }> {
+  const res = await safeFetch(`${API_ROOT}/doctor/signature`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getAuthHeaders(),
+    },
+    body: JSON.stringify({ signature_data: signatureData }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiErrorDetail(res, 'Failed to save doctor signature.'));
+  }
+  const data = await res.json();
+  if (data?.signature_data) {
+    updateStoredUser({ signature_data: data.signature_data });
+  }
+  return data;
 }
 
 // =====================================================================
