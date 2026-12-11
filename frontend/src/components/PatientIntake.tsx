@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   User,
   Calendar,
@@ -14,22 +14,54 @@ import {
   AlertTriangle,
   RotateCcw,
   Send,
-  FileText,
-  Stethoscope,
   PlusCircle,
-  Clock,
   ShieldCheck,
 } from 'lucide-react';
 import { Language } from '../utils/language';
-import { IqaResult, Patient, ScreeningDetail } from '../types';
+import { IqaResult, Patient, PatientVisitSummary, ScreeningDetail } from '../types';
 import {
   searchPatientsByPhone,
   createPatientRecord,
   updatePatientRecord,
   uploadAndAnalyzeScreening,
-  resolveAssetUrl,
 } from '../services/api';
 import { runClientFundusIqa } from '../utils/clientIqa';
+
+export const RECEPTION_DRAFT_STORAGE_KEY = 'netrax_reception_draft_v1';
+
+interface SubmittedVisitBanner {
+  visitId?: number | null;
+  visitNumber: number;
+  patientName: string;
+  patientCode: string;
+  eyeLabels: string[];
+}
+
+interface ReceptionDraftState {
+  patientId?: number;
+  patientCode: string;
+  name: string;
+  age: string;
+  gender: string;
+  phone: string;
+  diabetesYears: string;
+  bloodSugar: string;
+  bloodPressure: string;
+  priorEyeTreatment: string;
+  phoneQuery: string;
+  loadedVisitInfo: { count: number; lastDate?: string | null } | null;
+  loadedPatientVisits: PatientVisitSummary[];
+  submittedSummary: SubmittedVisitBanner | null;
+}
+
+function readReceptionDraft(): Partial<ReceptionDraftState> {
+  try {
+    const raw = sessionStorage.getItem(RECEPTION_DRAFT_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
 
 export interface ActivePatientState {
   patientId?: number;
@@ -100,30 +132,48 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
   initialPatient,
   onSaveAndProceed,
   onVisitSubmitted,
-  onGoToDoctorCabin,
 }) => {
+  const initialDraft = useRef<Partial<ReceptionDraftState>>(readReceptionDraft()).current;
+
   // Returning-patient instant lookup state
-  const [phoneQuery, setPhoneQuery] = useState('');
+  const [phoneQuery, setPhoneQuery] = useState(initialDraft.phoneQuery || '');
   const [searchingPhone, setSearchingPhone] = useState(false);
   const [phoneMatches, setPhoneMatches] = useState<Patient[] | null>(null);
   const [phoneSearchError, setPhoneSearchError] = useState<string | null>(null);
-  const [loadedVisitInfo, setLoadedVisitInfo] = useState<{ count: number; lastDate?: string | null } | null>(null);
-
-  // Patient registration state
-  const [patientId, setPatientId] = useState<number | undefined>(initialPatient.patientId);
-  const [patientCode, setPatientCode] = useState<string>(initialPatient.patientCode || '');
-  const [name, setName] = useState(initialPatient.name || '');
-  const [age, setAge] = useState(initialPatient.age > 0 ? String(initialPatient.age) : '');
-  const [gender, setGender] = useState(initialPatient.gender || 'Male');
-  const [phone, setPhone] = useState(initialPatient.phone || '');
-  const [diabetesYears, setDiabetesYears] = useState(
-    initialPatient.diabetesYears !== null && initialPatient.diabetesYears !== undefined
-      ? String(initialPatient.diabetesYears)
-      : ''
+  const [loadedVisitInfo, setLoadedVisitInfo] = useState<{ count: number; lastDate?: string | null } | null>(
+    initialDraft.loadedVisitInfo ?? null
   );
-  const [bloodSugar, setBloodSugar] = useState(initialPatient.bloodSugar || '');
-  const [bloodPressure, setBloodPressure] = useState(initialPatient.bloodPressure || '');
-  const [priorEyeTreatment, setPriorEyeTreatment] = useState(initialPatient.priorEyeTreatment || '');
+  const [loadedPatientVisits, setLoadedPatientVisits] = useState<PatientVisitSummary[]>(
+    Array.isArray(initialDraft.loadedPatientVisits) ? initialDraft.loadedPatientVisits : []
+  );
+  const searchMountedRef = useRef(false);
+
+  // Patient registration state (restored seamlessly from sessionStorage draft)
+  const [patientId, setPatientId] = useState<number | undefined>(
+    initialDraft.patientId ?? initialPatient.patientId
+  );
+  const [patientCode, setPatientCode] = useState<string>(
+    initialDraft.patientCode ?? initialPatient.patientCode ?? ''
+  );
+  const [name, setName] = useState(initialDraft.name ?? initialPatient.name ?? '');
+  const [age, setAge] = useState(
+    initialDraft.age ?? (initialPatient.age > 0 ? String(initialPatient.age) : '')
+  );
+  const [gender, setGender] = useState(initialDraft.gender ?? initialPatient.gender ?? 'Male');
+  const [phone, setPhone] = useState(initialDraft.phone ?? initialPatient.phone ?? '');
+  const [diabetesYears, setDiabetesYears] = useState(
+    initialDraft.diabetesYears ??
+      (initialPatient.diabetesYears !== null && initialPatient.diabetesYears !== undefined
+        ? String(initialPatient.diabetesYears)
+        : '')
+  );
+  const [bloodSugar, setBloodSugar] = useState(initialDraft.bloodSugar ?? initialPatient.bloodSugar ?? '');
+  const [bloodPressure, setBloodPressure] = useState(
+    initialDraft.bloodPressure ?? initialPatient.bloodPressure ?? ''
+  );
+  const [priorEyeTreatment, setPriorEyeTreatment] = useState(
+    initialDraft.priorEyeTreatment ?? initialPatient.priorEyeTreatment ?? ''
+  );
 
   // Dual OD / OS scan slots + live quality gate
   const [odSlot, setOdSlot] = useState<EyeUploadSlot>(emptyEyeSlot);
@@ -131,14 +181,56 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
   const odInputRef = useRef<HTMLInputElement>(null);
   const osInputRef = useRef<HTMLInputElement>(null);
 
-  // Submission & AI processing result state
+  // Submission & reception confirmation banner state (no AI diagnosis or PDF on Reception Desk)
   const [submitting, setSubmitting] = useState(false);
   const [submitProgress, setSubmitProgress] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [submittedResults, setSubmittedResults] = useState<ScreeningDetail[] | null>(null);
+  const [submittedSummary, setSubmittedSummary] = useState<SubmittedVisitBanner | null>(
+    initialDraft.submittedSummary ?? null
+  );
 
-  const handlePhoneLookup = async () => {
-    const q = phoneQuery.trim();
+  // Persist draft across tab switches & browser refreshes
+  useEffect(() => {
+    try {
+      const payload: ReceptionDraftState = {
+        patientId,
+        patientCode,
+        name,
+        age,
+        gender,
+        phone,
+        diabetesYears,
+        bloodSugar,
+        bloodPressure,
+        priorEyeTreatment,
+        phoneQuery,
+        loadedVisitInfo,
+        loadedPatientVisits,
+        submittedSummary,
+      };
+      sessionStorage.setItem(RECEPTION_DRAFT_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore sessionStorage quota issues
+    }
+  }, [
+    patientId,
+    patientCode,
+    name,
+    age,
+    gender,
+    phone,
+    diabetesYears,
+    bloodSugar,
+    bloodPressure,
+    priorEyeTreatment,
+    phoneQuery,
+    loadedVisitInfo,
+    loadedPatientVisits,
+    submittedSummary,
+  ]);
+
+  const handlePhoneLookup = async (overrideQuery?: string) => {
+    const q = (overrideQuery !== undefined ? overrideQuery : phoneQuery).trim();
     if (!q) {
       setPhoneMatches(null);
       setPhoneSearchError(null);
@@ -157,26 +249,76 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     }
   };
 
+  // Auto-lookup returning patients as reception types >= 3 characters
+  useEffect(() => {
+    if (!searchMountedRef.current) {
+      searchMountedRef.current = true;
+      return;
+    }
+    const q = phoneQuery.trim();
+    if (!q) {
+      setPhoneMatches(null);
+      setPhoneSearchError(null);
+      return;
+    }
+    if (q.length < 3) return;
+    const timer = window.setTimeout(() => {
+      handlePhoneLookup(q);
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [phoneQuery]);
+
   const applyRepeatPatient = (p: Patient) => {
-    setPatientId(typeof p.id === 'number' ? p.id : Number(p.id) || undefined);
-    setPatientCode(p.patient_code || '');
-    setName(p.full_name || '');
-    setAge(p.age ? String(p.age) : '');
-    setGender(p.gender || 'Male');
-    setPhone(p.phone || '');
-    setDiabetesYears(
-      p.diabetes_years !== null && p.diabetes_years !== undefined ? String(p.diabetes_years) : ''
-    );
-    setBloodSugar(p.blood_sugar || '');
-    setBloodPressure(p.blood_pressure || '');
-    setPriorEyeTreatment(p.prior_eye_treatment || '');
+    const resolvedId = typeof p.id === 'number' ? p.id : Number(p.id) || undefined;
+    const resolvedCode = p.patient_code || '';
+    const resolvedName = p.full_name || '';
+    const resolvedAge = p.age ? String(p.age) : '';
+    const resolvedGender = p.gender || 'Male';
+    const resolvedPhone = p.phone || '';
+    const resolvedYears =
+      p.diabetes_duration_years !== null && p.diabetes_duration_years !== undefined
+        ? String(p.diabetes_duration_years)
+        : p.diabetes_years !== null && p.diabetes_years !== undefined
+        ? String(p.diabetes_years)
+        : '';
+    const resolvedSugar = p.blood_sugar_mg_dl || p.blood_sugar || '';
+    const resolvedBp = p.blood_pressure || '';
+    const resolvedTx = p.prior_treatment || p.prior_eye_treatment || '';
+    const priorVisits = Array.isArray(p.visits) ? p.visits : [];
+    const visitCount = p.visit_count ?? priorVisits.length;
+
+    setPatientId(resolvedId);
+    setPatientCode(resolvedCode);
+    setName(resolvedName);
+    setAge(resolvedAge);
+    setGender(resolvedGender);
+    setPhone(resolvedPhone);
+    setDiabetesYears(resolvedYears);
+    setBloodSugar(resolvedSugar);
+    setBloodPressure(resolvedBp);
+    setPriorEyeTreatment(resolvedTx);
     setLoadedVisitInfo({
-      count: p.visit_count ?? 0,
-      lastDate: p.latest_visit_date || null,
+      count: visitCount,
+      lastDate: p.latest_visit_date || (priorVisits[0]?.visit_date ?? null),
     });
+    setLoadedPatientVisits(priorVisits);
     setPhoneMatches(null);
     setSubmitError(null);
-    setSubmittedResults(null);
+    setSubmittedSummary(null);
+
+    onSaveAndProceed?.({
+      ...initialPatient,
+      patientId: resolvedId,
+      patientCode: resolvedCode || undefined,
+      name: resolvedName,
+      age: Number(resolvedAge) || 0,
+      gender: resolvedGender,
+      phone: resolvedPhone,
+      diabetesYears: resolvedYears !== '' ? Number(resolvedYears) : null,
+      bloodSugar: resolvedSugar,
+      bloodPressure: resolvedBp,
+      priorEyeTreatment: resolvedTx,
+    });
   };
 
   const clearPatientForm = () => {
@@ -191,12 +333,18 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     setBloodPressure('');
     setPriorEyeTreatment('');
     setLoadedVisitInfo(null);
+    setLoadedPatientVisits([]);
     setPhoneQuery('');
     setPhoneMatches(null);
     setSubmitError(null);
     resetEyeSlot('OD');
     resetEyeSlot('OS');
-    setSubmittedResults(null);
+    setSubmittedSummary(null);
+    try {
+      sessionStorage.removeItem(RECEPTION_DRAFT_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
   };
 
   const resetEyeSlot = (side: 'OD' | 'OS') => {
@@ -212,7 +360,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
   const handleSelectEyeFile = async (side: 'OD' | 'OS', file: File) => {
     const setter = side === 'OD' ? setOdSlot : setOsSlot;
     const objectUrl = URL.createObjectURL(file);
-    setSubmittedResults(null);
+    setSubmittedSummary(null);
     setSubmitError(null);
     setter((prev) => {
       if (prev.previewUrl) URL.revokeObjectURL(prev.previewUrl);
@@ -365,7 +513,22 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
         priorEyeTreatment: savedPatient.prior_eye_treatment || priorEyeTreatment.trim(),
       };
 
-      setSubmittedResults(results);
+      const nextVisitNumber = (loadedVisitInfo?.count ?? 0) + 1;
+      const eyeLabels = results.map((r) => {
+        const up = String(r.eye_side || '').toUpperCase();
+        return up.includes('LEFT') || up.includes('OS') ? 'OS' : 'OD';
+      });
+      setSubmittedSummary({
+        visitId: sharedVisitId ?? results[0]?.visit_id ?? null,
+        visitNumber: nextVisitNumber,
+        patientName: savedPatient.full_name,
+        patientCode: resolvedPatientCode || `NX-${resolvedPatientId}`,
+        eyeLabels,
+      });
+      setLoadedVisitInfo({
+        count: nextVisitNumber,
+        lastDate: new Date().toISOString(),
+      });
       onSaveAndProceed?.(nextState);
       onVisitSubmitted?.(results, nextState);
     } catch (err: any) {
@@ -558,7 +721,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
           </div>
           <button
             type="button"
-            onClick={handlePhoneLookup}
+            onClick={() => handlePhoneLookup()}
             disabled={searchingPhone}
             className="px-4 py-2 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-xs flex items-center justify-center space-x-1.5 transition disabled:opacity-50"
           >
@@ -583,24 +746,60 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
           {phoneSearchError && <p className="text-xs text-rose-300">{phoneSearchError}</p>}
 
           {loadedVisitInfo && (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-teal-200">
-              <div className="flex items-center space-x-2">
-                <CheckCircle2 className="w-4 h-4 text-teal-400" />
-                <span>
-                  Loaded existing profile <b className="font-mono">{patientCode}</b> ({name}) •{' '}
-                  <b>{loadedVisitInfo.count}</b> prior {loadedVisitInfo.count === 1 ? 'visit' : 'visits'}
-                  {loadedVisitInfo.lastDate
-                    ? ` (Latest: ${new Date(loadedVisitInfo.lastDate).toLocaleDateString()})`
-                    : ''}
-                </span>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-teal-200">
+                <div className="flex items-center flex-wrap gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-teal-400 shrink-0" />
+                  <span>
+                    Loaded existing profile <b className="font-mono">{patientCode}</b> ({name})
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-teal-500/20 border border-teal-400/45 text-teal-200 text-[11px] font-bold">
+                    Previous Visits ({loadedVisitInfo.count})
+                  </span>
+                  {loadedVisitInfo.lastDate && (
+                    <span className="text-[11px] text-slate-400">
+                      Latest: {new Date(loadedVisitInfo.lastDate).toLocaleDateString()}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={clearPatientForm}
+                  className="text-xs text-slate-400 hover:text-white underline"
+                >
+                  Reset Form
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={clearPatientForm}
-                className="text-xs text-slate-400 hover:text-white underline"
-              >
-                Reset Form
-              </button>
+
+              {loadedPatientVisits.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+                  {loadedPatientVisits.slice(0, 3).map((v) => (
+                    <div
+                      key={v.visit_id}
+                      className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 text-[11px] text-slate-300 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-sky-300">
+                          Visit #{v.visit_number}
+                        </span>
+                        <span className="text-slate-400">
+                          {new Date(v.visit_date).toLocaleDateString()}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {v.scans.map((sc) => (
+                          <span
+                            key={sc.scan_id}
+                            className="px-2 py-0.5 rounded bg-slate-900 border border-white/10 font-mono text-[10px] text-slate-200"
+                          >
+                            {sc.eye_side}: G{sc.verified_grade}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -618,18 +817,21 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
                     onClick={() => applyRepeatPatient(m)}
                     className="p-3 rounded-xl bg-slate-950/80 hover:bg-slate-900 border border-teal-500/30 hover:border-teal-400 text-left transition flex items-center justify-between gap-2"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center space-x-1.5 flex-wrap">
                         <span className="text-[11px] font-mono font-bold text-teal-300">
                           {m.patient_code || `ID-${m.id}`}
                         </span>
                         <span className="text-xs font-bold text-white truncate">{m.full_name}</span>
                       </div>
-                      <p className="text-[11px] text-slate-400 truncate mt-0.5">
-                        {m.age}y • {m.gender} • {m.phone || 'No phone'} • {m.visit_count ?? 0} visits
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {m.age}y • {m.gender} • {m.phone || 'No phone'}
                       </p>
+                      <span className="inline-block px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-[10px] font-semibold text-sky-300">
+                        Previous Visits ({m.visit_count ?? m.visits?.length ?? 0})
+                      </span>
                     </div>
-                    <span className="px-2 py-1 rounded-lg bg-teal-500/15 text-teal-300 text-[11px] font-semibold shrink-0">
+                    <span className="px-2.5 py-1 rounded-lg bg-teal-500/15 text-teal-300 text-[11px] font-semibold shrink-0">
                       Load
                     </span>
                   </button>
@@ -853,100 +1055,36 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
         </div>
       </form>
 
-      {/* Instant AI Background Processing Result Summary After Visit Push */}
-      {submittedResults && submittedResults.length > 0 && (
-        <div className="p-5 rounded-2xl bg-[#0b1324] border border-emerald-500/40 shadow-xl space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-3">
-            <div className="flex items-center space-x-2.5">
-              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-              <div>
-                <h3 className="text-sm sm:text-base font-bold text-white">
-                  Visit #{submittedResults[0].visit_id || '-'} Pushed to Doctor Cabin Live Queue
-                </h3>
-                <p className="text-xs text-slate-400">
-                  Patient: <span className="text-white font-semibold">{submittedResults[0].patient.full_name}</span>{' '}
-                  ({submittedResults[0].patient.patient_code || patientCode})
-                </p>
-              </div>
+      {/* Minimalist Reception Queue Dispatch Confirmation (Zero AI Diagnosis / PDF Before Doctor Sign-Off) */}
+      {submittedSummary && (
+        <div className="p-5 rounded-2xl bg-[#0b1324] border border-emerald-500/40 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start sm:items-center space-x-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-5 h-5" />
             </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {submittedResults[0].visit_id && (
-                <a
-                  href={resolveAssetUrl(`/api/visits/${submittedResults[0].visit_id}/report.pdf`) || '#'}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-3.5 py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 text-xs font-bold flex items-center space-x-1.5 transition"
-                >
-                  <FileText className="w-3.5 h-3.5" />
-                  <span>1-Click Clinic PDF</span>
-                </a>
-              )}
-              {onGoToDoctorCabin && (
-                <button
-                  type="button"
-                  onClick={onGoToDoctorCabin}
-                  className="px-4 py-2 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 text-xs font-bold flex items-center space-x-1.5 transition"
-                >
-                  <Stethoscope className="w-3.5 h-3.5" />
-                  <span>Open Doctor Cabin</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={clearPatientForm}
-                className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-xs font-semibold text-slate-200 flex items-center space-x-1.5 transition"
-              >
-                <PlusCircle className="w-3.5 h-3.5" />
-                <span>Next Patient</span>
-              </button>
+            <div>
+              <h3 className="text-sm sm:text-base font-bold text-white">
+                Visit #{submittedSummary.visitNumber} Sent to Doctor Cabin Queue
+              </h3>
+              <p className="text-xs text-slate-300 mt-0.5">
+                Patient: <span className="text-white font-semibold">{submittedSummary.patientName}</span>{' '}
+                (<span className="font-mono text-teal-300">{submittedSummary.patientCode}</span>) •{' '}
+                {submittedSummary.eyeLabels.length >= 2
+                  ? 'OD & OS scans'
+                  : `${submittedSummary.eyeLabels[0] || 'Retinal'} scan`}{' '}
+                queued for clinician review
+              </p>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {submittedResults.map((res) => {
-              const grade = res.predicted_grade ?? res.prediction?.predicted_grade ?? 0;
-              const predSet = res.prediction_set ?? res.prediction?.prediction_set ?? [grade];
-              const isLowConfidence = Boolean(res.needs_doctor_review || predSet.length > 1);
-              return (
-                <div
-                  key={res.id}
-                  className="p-4 rounded-xl bg-slate-950/75 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center flex-wrap gap-2">
-                      <span className="text-xs font-bold text-sky-300">{res.eye_side}</span>
-                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-900 text-white border border-white/10">
-                        AI ICDR Grade {grade}
-                      </span>
-                      <span className="text-[11px] font-mono text-slate-300">
-                        Set [{predSet.join(', ')}]
-                      </span>
-                    </div>
-                    {isLowConfidence ? (
-                      <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-400/45">
-                        <Clock className="w-3 h-3" />
-                        <span>Low Confidence – Doctor Review Required</span>
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>High Confidence • Queued in Doctor Cabin</span>
-                      </span>
-                    )}
-                  </div>
-
-                  {res.raw_image_url && (
-                    <img
-                      src={resolveAssetUrl(res.raw_image_url)}
-                      alt={res.eye_side}
-                      className="w-16 h-16 rounded-lg object-cover border border-white/15 shrink-0"
-                    />
-                  )}
-                </div>
-              );
-            })}
-          </div>
+          <button
+            type="button"
+            onClick={clearPatientForm}
+            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-teal-400 hover:from-sky-400 hover:to-teal-300 text-slate-950 text-xs sm:text-sm font-bold inline-flex items-center justify-center space-x-1.5 shadow-lg transition shrink-0"
+          >
+            <PlusCircle className="w-4 h-4" />
+            <span>+ Register Next Patient</span>
+          </button>
         </div>
       )}
     </div>

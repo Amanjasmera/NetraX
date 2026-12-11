@@ -55,6 +55,8 @@ interface DoctorPortalProps {
   onPendingCountChange?: (count: number) => void;
   onNavigateHome?: () => void;
   onOpenLoginModal?: () => void;
+  isActive?: boolean;
+  refreshTrigger?: number;
 }
 
 interface GroupedVisitCase extends DoctorQueueItem {
@@ -273,6 +275,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   onPendingCountChange,
   onNavigateHome,
   onOpenLoginModal,
+  isActive = true,
+  refreshTrigger = 0,
 }) => {
   const currentRole = (getUserRole() || '').toLowerCase();
   const currentUser: UserProfile | null = getStoredUser();
@@ -465,6 +469,19 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
     }
   }, [isDoctor, statusFilter, gradeFilter]);
 
+  const tabRefreshMountedRef = useRef(false);
+  useEffect(() => {
+    if (!tabRefreshMountedRef.current) {
+      tabRefreshMountedRef.current = true;
+      return;
+    }
+    if (!isDoctor) return;
+    if (isActive || refreshTrigger > 0) {
+      loadStats();
+      loadQueue();
+    }
+  }, [isDoctor, isActive, refreshTrigger]);
+
   const searchMountedRef = useRef(false);
   useEffect(() => {
     if (!searchMountedRef.current) {
@@ -555,8 +572,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       setPan({ x: 0, y: 0 });
       setComparePreviousVisit(false);
 
-      const pid = selectedCase.patient?.id;
-      if (typeof pid === 'number' && pid > 0) {
+      const pid = selectedCase.patient?.id ?? selectedCase.patient?.patient_code;
+      if (pid !== null && pid !== undefined && String(pid).trim() !== '') {
         setHistoryLoading(true);
         getPatientHistory(pid)
           .then((hist) => setPatientHistory(hist))
@@ -1550,7 +1567,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
               <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-slate-300">
-                    Previous Visit ({new Date(previousVisit.visit_date).toLocaleDateString()})
+                    {previousVisit.visit_number ? `Visit #${previousVisit.visit_number}` : 'Previous Visit'} (
+                    {new Date(previousVisit.visit_date).toLocaleDateString()})
                   </span>
                   <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-sky-300 border border-slate-700">
                     Verified Grade {previousEyeScan?.verified_grade ?? '-'}

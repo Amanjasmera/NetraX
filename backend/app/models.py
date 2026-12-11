@@ -615,6 +615,31 @@ class PatientUpdate(BaseModel):
     diabetes_history: Optional[str] = None
 
 
+class PatientVisitScanSummary(BaseModel):
+    scan_id: int
+    eye_side: str
+    quality_status: str = "PASS"
+    ai_icdr_grade: int = 0
+    verified_grade: int = 0
+    doctor_override_grade: Optional[int] = None
+    doctor_notes: Optional[str] = None
+    recommended_action: Optional[str] = None
+    next_step_action: Optional[str] = None
+    verified_at: Optional[datetime] = None
+    original_image_url: Optional[str] = None
+    gradcam_image_url: Optional[str] = None
+
+
+class PatientVisitSummary(BaseModel):
+    visit_id: int
+    visit_number: int
+    visit_date: datetime
+    status: str
+    priority_level: str
+    next_followup_date: Optional[date] = None
+    scans: List[PatientVisitScanSummary] = []
+
+
 class PatientResponse(BaseModel):
     id: Union[str, int]
     patient_code: Optional[str] = None
@@ -623,15 +648,20 @@ class PatientResponse(BaseModel):
     gender: str
     phone: Optional[str] = None
     address_or_village: Optional[str] = None
+    diabetes_type: Optional[str] = "Type 2 Diabetes"
     diabetes_years: Optional[float] = None
+    diabetes_duration_years: Optional[float] = None
     blood_sugar: Optional[str] = None
+    blood_sugar_mg_dl: Optional[str] = None
     blood_pressure: Optional[str] = None
     has_hypertension: bool = False
     eye_symptoms: Optional[str] = None
     prior_eye_treatment: Optional[str] = None
+    prior_treatment: Optional[str] = None
     diabetes_history: Optional[str] = "Type 2 Diabetes"
     visit_count: Optional[int] = None
     latest_visit_date: Optional[datetime] = None
+    visits: List[PatientVisitSummary] = []
     created_at: datetime
 
     class Config:

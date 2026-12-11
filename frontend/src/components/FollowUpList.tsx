@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CalendarClock,
   Phone,
@@ -25,7 +25,15 @@ const WINDOW_TABS: { key: FollowUpWindow; label: string }[] = [
   { key: '6m', label: 'Due within 6 Months' },
 ];
 
-export const FollowUpList: React.FC = () => {
+interface FollowUpListProps {
+  isActive?: boolean;
+  refreshTrigger?: number;
+}
+
+export const FollowUpList: React.FC<FollowUpListProps> = ({
+  isActive = true,
+  refreshTrigger = 0,
+}) => {
   const [windowFilter, setWindowFilter] = useState<FollowUpWindow>('all');
   const [items, setItems] = useState<FollowUpItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -71,9 +79,20 @@ export const FollowUpList: React.FC = () => {
     }
   };
 
+  const refreshMountedRef = useRef(false);
   useEffect(() => {
     loadFollowUps(windowFilter);
   }, [windowFilter]);
+
+  useEffect(() => {
+    if (!refreshMountedRef.current) {
+      refreshMountedRef.current = true;
+      return;
+    }
+    if (isActive || refreshTrigger > 0) {
+      loadFollowUps(windowFilter);
+    }
+  }, [isActive, refreshTrigger]);
 
   const handleCopyPhone = async (visitId: number, phone?: string | null) => {
     if (!phone) return;

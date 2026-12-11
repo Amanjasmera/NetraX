@@ -2,6 +2,31 @@ export type EyeSide = 'LEFT' | 'RIGHT';
 
 export type ReferralUrgency = 'ROUTINE' | 'NON_URGENT' | 'URGENT' | 'CRITICAL' | 'RETAKE';
 
+export interface PatientVisitScanSummary {
+  scan_id: number;
+  eye_side: 'OD' | 'OS' | string;
+  quality_status: string;
+  ai_icdr_grade: number;
+  verified_grade: number;
+  doctor_override_grade?: number | null;
+  doctor_notes?: string | null;
+  recommended_action?: string | null;
+  next_step_action?: string | null;
+  verified_at?: string | null;
+  original_image_url?: string | null;
+  gradcam_image_url?: string | null;
+}
+
+export interface PatientVisitSummary {
+  visit_id: number;
+  visit_number: number;
+  visit_date: string;
+  status: string;
+  priority_level: string;
+  next_followup_date?: string | null;
+  scans: PatientVisitScanSummary[];
+}
+
 export interface Patient {
   id: string | number;
   patient_code?: string;
@@ -11,15 +36,20 @@ export interface Patient {
   phone?: string;
   email?: string | null;
   address_or_village?: string;
+  diabetes_type?: string | null;
   diabetes_years?: number | null;
+  diabetes_duration_years?: number | null;
   blood_sugar?: string | null;
+  blood_sugar_mg_dl?: string | null;
   blood_pressure?: string | null;
   has_hypertension?: boolean;
   eye_symptoms?: string | null;
   prior_eye_treatment?: string | null;
+  prior_treatment?: string | null;
   diabetes_history: string;
   visit_count?: number;
   latest_visit_date?: string | null;
+  visits?: PatientVisitSummary[];
   created_at?: string;
   symptoms?: string;
 }
@@ -437,11 +467,13 @@ export interface PatientHistoryScanItem {
   verified_grade: number;
   doctor_notes?: string | null;
   recommended_action?: string | null;
+  next_step_action?: string | null;
   verified_at?: string | null;
 }
 
 export interface PatientHistoryVisit {
   visit_id: number;
+  visit_number?: number;
   visit_date: string;
   status: string;
   priority_level: string;

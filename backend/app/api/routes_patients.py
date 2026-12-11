@@ -1,12 +1,22 @@
 from pathlib import Path
 import re
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import desc, or_, func
-from sqlalchemy.orm import Session
+from sqlalchemy import asc, desc, or_, func
+from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
-from app.models import Patient, Visit, RetinalScan, PatientCreate, PatientUpdate, PatientResponse
+from app.models import (
+    Patient,
+    Visit,
+    RetinalScan,
+    Screening,
+    PatientCreate,
+    PatientUpdate,
+    PatientResponse,
+    PatientVisitScanSummary,
+    PatientVisitSummary,
+)
 
 router = APIRouter(prefix="/patients", tags=["Patients & Clinic Intake"])
 
@@ -17,14 +27,91 @@ def _normalize_phone_digits(phone: Optional[str]) -> str:
     return re.sub(r"\D+", "", phone)
 
 
-def _serialize_patient(patient: Patient, db: Session) -> PatientResponse:
-    visit_count = db.query(func.count(Visit.id)).filter(Visit.patient_id == patient.id).scalar() or 0
-    latest_visit = (
-        db.query(Visit.visit_date)
+def _strip_sql_phone_chars(column):
+    cleaned = func.coalesce(column, "")
+    for ch in (" ", "-", "+", "(", ")", "."):
+        cleaned = func.replace(cleaned, ch, "")
+    return cleaned
+
+
+def _extract_diabetes_type(history: Optional[str]) -> str:
+    if not history:
+        return "Type 2 Diabetes"
+    low = history.lower()
+    if "type 1" in low:
+        return "Type 1 Diabetes"
+    if "gestational" in low:
+        return "Gestational Diabetes"
+    if "pre-diab" in low or "prediab" in low:
+        return "Pre-Diabetes"
+    return "Type 2 Diabetes"
+
+
+def _build_visit_history_payload(patient: Patient, db: Session) -> Tuple[int, List[PatientVisitSummary]]:
+    visits = (
+        db.query(Visit)
+        .options(joinedload(Visit.retinal_scans))
         .filter(Visit.patient_id == patient.id)
-        .order_by(desc(Visit.visit_date))
-        .first()
+        .order_by(asc(Visit.visit_date), asc(Visit.id))
+        .all()
     )
+    summaries: List[PatientVisitSummary] = []
+    for idx, v in enumerate(visits, start=1):
+        scans_payload: List[PatientVisitScanSummary] = []
+        for sc in sorted(v.retinal_scans or [], key=lambda s: (0 if str(s.eye_side).upper() == "OD" else 1, s.id)):
+            verified_grade = (
+                sc.doctor_override_grade
+                if sc.doctor_override_grade is not None
+                else (sc.predicted_grade if sc.predicted_grade is not None else sc.ai_icdr_grade)
+            )
+            scans_payload.append(
+                PatientVisitScanSummary(
+                    scan_id=sc.id,
+                    eye_side=sc.eye_side,
+                    quality_status=sc.quality_status or ("PASS" if sc.image_quality_ok else "RETAKE_BLUR"),
+                    ai_icdr_grade=int(sc.ai_icdr_grade or 0),
+                    verified_grade=int(verified_grade or 0),
+                    doctor_override_grade=sc.doctor_override_grade,
+                    doctor_notes=sc.doctor_notes,
+                    recommended_action=sc.recommended_action,
+                    next_step_action=sc.recommended_action,
+                    verified_at=sc.verified_at,
+                    original_image_url=f"/api/v1/files/{Path(sc.original_image_path).name}" if sc.original_image_path else None,
+                    gradcam_image_url=f"/api/v1/files/{Path(sc.gradcam_image_path).name}" if sc.gradcam_image_path else None,
+                )
+            )
+        summaries.append(
+            PatientVisitSummary(
+                visit_id=v.id,
+                visit_number=idx,
+                visit_date=v.visit_date,
+                status=v.status,
+                priority_level=v.priority_level,
+                next_followup_date=v.next_followup_date,
+                scans=scans_payload,
+            )
+        )
+
+    # Return newest-first chronological list while preserving ascending 1..N visit_number labels
+    summaries.reverse()
+    return len(visits), summaries
+
+
+def _serialize_patient(patient: Patient, db: Session, include_visits: bool = True) -> PatientResponse:
+    if include_visits:
+        visit_count, ordered_visits = _build_visit_history_payload(patient, db)
+        latest_date = ordered_visits[0].visit_date if ordered_visits else None
+    else:
+        visit_count = db.query(func.count(Visit.id)).filter(Visit.patient_id == patient.id).scalar() or 0
+        latest_visit = (
+            db.query(Visit.visit_date)
+            .filter(Visit.patient_id == patient.id)
+            .order_by(desc(Visit.visit_date))
+            .first()
+        )
+        ordered_visits = []
+        latest_date = latest_visit[0] if latest_visit else None
+
     return PatientResponse(
         id=patient.id,
         patient_code=patient.patient_code,
@@ -33,15 +120,20 @@ def _serialize_patient(patient: Patient, db: Session) -> PatientResponse:
         gender=patient.gender,
         phone=patient.phone,
         address_or_village=patient.address_or_village,
+        diabetes_type=_extract_diabetes_type(patient.diabetes_history),
         diabetes_years=patient.diabetes_years,
+        diabetes_duration_years=patient.diabetes_years,
         blood_sugar=patient.blood_sugar,
+        blood_sugar_mg_dl=patient.blood_sugar,
         blood_pressure=patient.blood_pressure,
         has_hypertension=bool(patient.has_hypertension),
         eye_symptoms=patient.eye_symptoms,
         prior_eye_treatment=patient.prior_eye_treatment,
+        prior_treatment=patient.prior_eye_treatment,
         diabetes_history=patient.diabetes_history,
         visit_count=int(visit_count),
-        latest_visit_date=latest_visit[0] if latest_visit else None,
+        latest_visit_date=latest_date,
+        visits=ordered_visits,
         created_at=patient.created_at,
     )
 
@@ -112,48 +204,52 @@ def search_patients(
     limit: int = Query(25, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    """Searches patients in PostgreSQL by phone number (for repeat clinic visits), name, or patient code."""
+    """Searches patients in PostgreSQL by normalized phone digits (stripping +91/spaces/hyphens), case-insensitive patient_code, or patient name."""
     query = db.query(Patient)
+    stripped_phone = _strip_sql_phone_chars(Patient.phone)
 
-    if phone and phone.strip():
-        raw_phone = phone.strip()
-        digits = _normalize_phone_digits(raw_phone)
+    search_input = (phone or "").strip() or (q or "").strip()
+    if search_input:
+        digits = _normalize_phone_digits(search_input)
         filters = [
-            Patient.phone.ilike(f"%{raw_phone}%"),
-            Patient.patient_code.ilike(f"%{raw_phone}%"),
-            Patient.full_name.ilike(f"%{raw_phone}%"),
+            Patient.phone.ilike(f"%{search_input}%"),
+            func.lower(Patient.patient_code).ilike(f"%{search_input.lower()}%"),
+            Patient.full_name.ilike(f"%{search_input}%"),
+            Patient.address_or_village.ilike(f"%{search_input}%"),
         ]
-        if digits and len(digits) >= 4:
-            tail = digits[-10:] if len(digits) > 10 else digits
-            filters.append(Patient.phone.ilike(f"%{tail}%"))
-            filters.append(Patient.phone.ilike(f"%{digits[-4:]}%"))
+        if digits and len(digits) >= 3:
+            tail10 = digits[-10:] if len(digits) > 10 else digits
+            filters.append(stripped_phone.ilike(f"%{digits}%"))
+            filters.append(stripped_phone.ilike(f"%{tail10}%"))
+            if len(tail10) >= 6:
+                filters.append(stripped_phone.ilike(f"%{tail10[-6:]}%"))
         query = query.filter(or_(*filters))
-
-    if q and q.strip():
-        term = f"%{q.strip()}%"
-        query = query.filter(
-            or_(
-                Patient.full_name.ilike(term),
-                Patient.phone.ilike(term),
-                Patient.patient_code.ilike(term),
-                Patient.address_or_village.ilike(term),
-            )
-        )
 
     patients = query.order_by(desc(Patient.created_at)).limit(limit).all()
 
-    if phone and phone.strip():
-        search_digits = _normalize_phone_digits(phone)
-        if len(search_digits) >= 6:
-            exact = [
+    if search_input:
+        search_digits = _normalize_phone_digits(search_input)
+        is_phone_query = (
+            search_input.replace("+", "")
+            .replace("-", "")
+            .replace(" ", "")
+            .replace("(", "")
+            .replace(")", "")
+            .replace(".", "")
+            .isdigit()
+        )
+        if len(search_digits) >= 6 and is_phone_query:
+            tail = search_digits[-10:]
+            exact_phone_matches = [
                 p for p in patients
-                if _normalize_phone_digits(p.phone).endswith(search_digits[-10:])
+                if _normalize_phone_digits(p.phone).endswith(tail)
+                or tail in _normalize_phone_digits(p.phone)
                 or search_digits in _normalize_phone_digits(p.phone)
             ]
-            if exact:
-                patients = exact
+            if exact_phone_matches:
+                patients = exact_phone_matches
 
-    return [_serialize_patient(p, db) for p in patients]
+    return [_serialize_patient(p, db, include_visits=True) for p in patients]
 
 
 @router.get(
@@ -162,7 +258,7 @@ def search_patients(
     summary="Lookup Repeat Patients by Phone or Patient ID"
 )
 def search_patients_alias(
-    phone: Optional[str] = Query(None, description="Phone number or Unique Patient ID"),
+    phone: Optional[str] = Query(None, description="Phone number, Unique Patient ID, or Name"),
     q: Optional[str] = Query(None, description="Search by name, phone, or patient_code"),
     limit: int = Query(25, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -171,25 +267,40 @@ def search_patients_alias(
 
 
 @router.get(
-    "/{patient_id}/history",
+    "/{patient_identifier}/history",
     summary="Retrieve Chronological Visit & Scan History for Repeat-Patient Comparison"
 )
-def get_patient_visit_history(patient_id: int, db: Session = Depends(get_db)):
-    patient = db.query(Patient).filter(Patient.id == patient_id).first()
+def get_patient_visit_history(patient_identifier: str, db: Session = Depends(get_db)):
+    ident = str(patient_identifier).strip()
+    patient = None
+    if ident.isdigit():
+        patient = db.query(Patient).filter(Patient.id == int(ident)).first()
+    if patient is None:
+        patient = (
+            db.query(Patient)
+            .filter(func.lower(Patient.patient_code) == ident.lower())
+            .first()
+        )
+    if patient is None:
+        linked_screening = db.query(Screening).filter(Screening.record_id == ident).first()
+        if linked_screening and linked_screening.patient_id:
+            patient = db.query(Patient).filter(Patient.id == linked_screening.patient_id).first()
+
     if not patient:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Patient {patient_id} not found.")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Patient {patient_identifier} not found.")
 
     visits = (
         db.query(Visit)
+        .options(joinedload(Visit.retinal_scans))
         .filter(Visit.patient_id == patient.id)
-        .order_by(desc(Visit.visit_date), desc(Visit.id))
+        .order_by(asc(Visit.visit_date), asc(Visit.id))
         .all()
     )
 
     visit_items = []
-    for v in visits:
+    for visit_num, v in enumerate(visits, start=1):
         scans_payload = []
-        for sc in sorted(v.retinal_scans or [], key=lambda s: (0 if s.eye_side == "OD" else 1, s.id)):
+        for sc in sorted(v.retinal_scans or [], key=lambda s: (0 if str(s.eye_side).upper() == "OD" else 1, s.id)):
             verified_grade = (
                 sc.doctor_override_grade
                 if sc.doctor_override_grade is not None
@@ -212,11 +323,13 @@ def get_patient_visit_history(patient_id: int, db: Session = Depends(get_db)):
                 "verified_grade": verified_grade,
                 "doctor_notes": sc.doctor_notes,
                 "recommended_action": sc.recommended_action,
+                "next_step_action": sc.recommended_action,
                 "verified_at": sc.verified_at.isoformat() if sc.verified_at else None,
             })
 
         visit_items.append({
             "visit_id": v.id,
+            "visit_number": visit_num,
             "visit_date": v.visit_date.isoformat() if v.visit_date else None,
             "status": v.status,
             "priority_level": v.priority_level,
@@ -226,8 +339,11 @@ def get_patient_visit_history(patient_id: int, db: Session = Depends(get_db)):
             "scans": scans_payload,
         })
 
+    # Return newest-first chronological list while keeping accurate 1-based visit_number
+    visit_items.reverse()
+
     return {
-        "patient": _serialize_patient(patient, db).model_dump(),
+        "patient": _serialize_patient(patient, db, include_visits=True).model_dump(),
         "visit_count": len(visit_items),
         "visits": visit_items,
     }

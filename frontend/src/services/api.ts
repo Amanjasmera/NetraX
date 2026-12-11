@@ -431,10 +431,13 @@ export async function searchPatientsByPhone(phone: string): Promise<Patient[]> {
   return res.json();
 }
 
-export async function getPatientHistory(patientId: number): Promise<PatientHistoryResponse> {
-  const res = await safeFetch(`${API_ROOT}/patients/${patientId}/history`, {
-    headers: getAuthHeaders(),
-  });
+export async function getPatientHistory(patientIdentifier: number | string): Promise<PatientHistoryResponse> {
+  const res = await safeFetch(
+    `${API_ROOT}/patients/${encodeURIComponent(String(patientIdentifier))}/history`,
+    {
+      headers: getAuthHeaders(),
+    }
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || 'Failed to load patient visit history.');
