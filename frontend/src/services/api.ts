@@ -109,7 +109,7 @@ async function safeFetch(input: string, init?: RequestInit): Promise<Response> {
           }
           if (isTransient) {
             throw new Error(
-              `Unable to reach the NETRA X server at ${API_BASE_URL || window.location.origin}. Please wait a moment and try again.`
+              'Unable to reach the clinic server right now. Please wait a moment and try again.'
             );
           }
           throw err;
@@ -129,6 +129,33 @@ async function safeFetch(input: string, init?: RequestInit): Promise<Response> {
     window.clearTimeout(wakingTimer);
     wakingRequestIds.delete(reqId);
     emitServerStatus();
+  }
+}
+
+/**
+ * Silent cold-start warm-up probe on app mount (`GET /api/health/db`).
+ * Retries 502/503/504 responses up to 3 times (65s timeout) without triggering blocking banners.
+ */
+export async function warmUpClinicServer(): Promise<void> {
+  for (let attempt = 0; attempt <= MAX_COLD_START_RETRIES; attempt += 1) {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), COLD_START_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${API_ROOT}/health/db`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!RETRYABLE_GATEWAY_STATUSES.has(res.status)) {
+        return;
+      }
+    } catch {
+      // Silent background wake-up: ignore errors cleanly
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
+    if (attempt < MAX_COLD_START_RETRIES) {
+      await sleepMs(1500 * (attempt + 1));
+    }
   }
 }
 

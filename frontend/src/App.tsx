@@ -7,7 +7,7 @@ import { FollowUpList } from './components/FollowUpList';
 import { ReportModal } from './components/ReportModal';
 import { AuthModal } from './components/AuthModal';
 import { ScreeningDetail, UserProfile } from './types';
-import { getStoredUser, clearAuthSession, isDoctorUser, subscribeServerStatus } from './services/api';
+import { getStoredUser, clearAuthSession, isDoctorUser, subscribeServerStatus, warmUpClinicServer } from './services/api';
 import { AlertTriangle, LogIn, Lock, Loader2 } from 'lucide-react';
 
 const initialPatientState: ActivePatientState = {
@@ -75,6 +75,11 @@ export default function App() {
   const [clinicRefreshToken, setClinicRefreshToken] = useState<number>(0);
 
   useEffect(() => subscribeServerStatus(setServerStatusMessage), []);
+
+  // Silent Render / backend DB warm-up probe on initial app mount
+  useEffect(() => {
+    void warmUpClinicServer();
+  }, []);
 
   const [activeTab, setActiveTab] = useState<NavigationTab>(() => {
     const params = new URLSearchParams(window.location.search);

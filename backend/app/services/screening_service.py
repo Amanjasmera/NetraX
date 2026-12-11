@@ -569,29 +569,12 @@ class ScreeningService:
         db.commit()
         db.refresh(screening)
 
-        # Generate Bilingual PDF Report
-        report_data = {
-            "id": screening_id,
-            "patient": {
-                "full_name": patient.full_name,
-                "age": patient.age,
-                "gender": patient.gender,
-                "diabetes_history": patient.diabetes_history
-            },
-            "eye_side": eye_side,
-            "iqa": iqa,
-            "raw_image_path": str(raw_path),
-            "preprocessed_image_path": str(prep_path),
-            "prediction": prediction_result,
-            "lesions": lesion_data,
-            "status": screening.status,
-            "referral_urgency": screening.referral_urgency,
-            "systemic_risk": triage["systemic_risk"],
-            "next_screening_interval": triage["next_interval"]
-        }
-        PDFReportGenerator.generate_report(report_data)
+        # Build full screening payload (including Grad-CAM, lesion mask, conformal set & summary)
+        # and generate the clinic PDF report on disk.
+        screening_payload = self.get_screening_dict(db, screening_id)
+        PDFReportGenerator.generate_report(screening_payload, db=db)
 
-        return self.get_screening_dict(db, screening_id)
+        return screening_payload
 
     @staticmethod
     def get_screening_dict(db: Session, screening_id: str) -> Optional[Dict[str, Any]]:

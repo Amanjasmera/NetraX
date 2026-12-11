@@ -520,13 +520,51 @@ class PDFReportGenerator:
         db_orig = matching_scan.original_image_path if matching_scan else None
         db_grad = matching_scan.gradcam_image_path if matching_scan else None
 
-        def safe_image(primary_cand: Any, fallback_cands: Optional[Iterable[Any]] = None):
+        def safe_image(
+            primary_cand: Any,
+            fallback_cands: Optional[Iterable[Any]] = None,
+            composite_base_cand: Any = None,
+        ):
             candidates = [primary_cand, *(fallback_cands or ())]
             for cand in candidates:
                 resolved = cls._resolve_image_source(cand)
                 if resolved is None:
                     continue
                 try:
+                    # Composite transparent 4-channel RGBA lesion overlays onto raw fundus so outlines remain crisp on paper
+                    if (
+                        isinstance(resolved, str)
+                        and resolved.lower().endswith(".png")
+                        and composite_base_cand is not None
+                    ):
+                        import cv2
+                        import numpy as np
+
+                        overlay_img = cv2.imread(resolved, cv2.IMREAD_UNCHANGED)
+                        base_resolved = cls._resolve_image_source(composite_base_cand)
+                        if (
+                            overlay_img is not None
+                            and overlay_img.ndim == 3
+                            and overlay_img.shape[2] == 4
+                            and isinstance(base_resolved, str)
+                        ):
+                            base_bgr = cv2.imread(base_resolved, cv2.IMREAD_COLOR)
+                            if base_bgr is not None:
+                                if overlay_img.shape[:2] != base_bgr.shape[:2]:
+                                    overlay_img = cv2.resize(
+                                        overlay_img,
+                                        (base_bgr.shape[1], base_bgr.shape[0]),
+                                        interpolation=cv2.INTER_LINEAR,
+                                    )
+                                alpha = (overlay_img[:, :, 3:4].astype(np.float32)) / 255.0
+                                blended = (
+                                    base_bgr.astype(np.float32) * (1.0 - alpha)
+                                    + overlay_img[:, :, :3].astype(np.float32) * alpha
+                                )
+                                ok, enc = cv2.imencode(".png", np.clip(blended, 0, 255).astype(np.uint8))
+                                if ok:
+                                    return Image(io.BytesIO(enc.tobytes()), width=122, height=122, kind='proportional')
+
                     return Image(resolved, width=122, height=122, kind='proportional')
                 except Exception:
                     continue
@@ -565,7 +603,11 @@ class PDFReportGenerator:
                 safe_image(raw_path, [raw_url, db_orig, gradcam_path, db_grad]),
                 safe_image(prep_path, [prep_url, raw_path, raw_url, db_orig]),
                 safe_image(gradcam_path, [gradcam_url, db_grad, raw_path, raw_url, db_orig]),
-                safe_image(mask_path, [mask_url, gradcam_path, gradcam_url, db_grad, raw_path, raw_url])
+                safe_image(
+                    mask_path,
+                    [mask_url, gradcam_path, gradcam_url, db_grad, raw_path, raw_url],
+                    composite_base_cand=(raw_path or raw_url or db_orig),
+                )
             ]
             row_labels = [
                 Paragraph("<div align='center'><b>1. Raw Fundus Photo</b></div>", body_style),
