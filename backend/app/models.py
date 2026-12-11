@@ -894,6 +894,7 @@ class FollowUpItem(BaseModel):
     reminded_at: Optional[datetime] = None
     visit_status: str
     is_reviewed: bool = False
+    report_token: Optional[str] = None
     scans: List[RetinalScanSummary] = []
 
 

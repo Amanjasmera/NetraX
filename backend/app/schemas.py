@@ -170,6 +170,7 @@ class DoctorQueueItem(BaseModel):
     created_at: Optional[str] = None
     referral_urgency: Optional[str] = "ROUTINE"
     status: Optional[str] = "ANALYZED"
+    report_token: Optional[str] = None
     visit_scans: List[DoctorQueueScanItem] = []
 
 class ScreeningResponse(ScreeningBase):

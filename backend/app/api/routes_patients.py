@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import asc, desc, or_, func
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.phone_utils import normalize_e164_phone
 from app.database import get_db
 from app.models import (
     Patient,
@@ -150,7 +151,7 @@ def create_patient(payload: PatientCreate, db: Session = Depends(get_db)):
     if not clean_name:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Patient full_name is required.")
 
-    clean_phone = payload.phone.strip() if payload.phone else None
+    clean_phone = normalize_e164_phone(payload.phone)
     custom_code = payload.patient_code.strip() if payload.patient_code else None
     if custom_code:
         existing_code = db.query(Patient).filter(Patient.patient_code == custom_code).first()
@@ -373,7 +374,9 @@ def update_patient(patient_id: int, payload: PatientUpdate, db: Session = Depend
 
     update_data = payload.model_dump(exclude_unset=True)
     for field, val in update_data.items():
-        if field == "blood_sugar" and val is not None:
+        if field == "phone":
+            val = normalize_e164_phone(val)
+        elif field == "blood_sugar" and val is not None:
             val = str(val).strip() or None
         elif isinstance(val, str):
             val = val.strip() or None

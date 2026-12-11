@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.config import REPORT_DIR
 from app.core.auth import require_doctor
+from app.core.phone_utils import create_public_report_token, verify_public_report_token
 from app.core.report_generator import PDFReportGenerator
 from app.core.triage import get_triage_info
 from app.database import get_db
@@ -356,6 +357,82 @@ def download_visit_pdf_report(visit_id: int, db: Session = Depends(get_db)):
     )
 
 
+@router.get(
+    "/visits/{visit_id}/public-link",
+    summary="Generate Signed Public Report Path & HMAC Token for WhatsApp/Patient Sharing",
+)
+def get_public_report_link_token(
+    visit_id: int,
+    request: Request,
+    current_user: User = Depends(require_doctor),
+    db: Session = Depends(get_db),
+):
+    visit = db.query(Visit).filter(Visit.id == visit_id).first()
+    if not visit:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit {visit_id} not found.")
+    token = create_public_report_token(visit.id)
+    public_base = os.environ.get("PUBLIC_BACKEND_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    return {
+        "visit_id": visit.id,
+        "report_token": token,
+        "public_path": f"/api/public/reports/{visit.id}?token={token}",
+        "public_url": f"{public_base}/api/public/reports/{visit.id}?token={token}",
+    }
+
+
+@router.get(
+    "/public/reports/{visit_id}",
+    summary="Tokenized Public Clinic PDF Report (For WhatsApp / Patient Mobile Opening)",
+)
+def download_public_signed_visit_report(
+    visit_id: int,
+    token: str = Query(..., min_length=16, description="HMAC signature token for patient report access"),
+    db: Session = Depends(get_db),
+):
+    """
+    Validates HMAC signature for `visit_id` without requiring doctor cookies so patients
+    tapping a WhatsApp report link open their inline PDF immediately.
+    """
+    if not verify_public_report_token(visit_id, token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing report signature token.",
+        )
+
+    visit = (
+        db.query(Visit)
+        .options(joinedload(Visit.patient))
+        .filter(Visit.id == visit_id)
+        .first()
+    )
+    if not visit:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Visit {visit_id} not found.")
+
+    patient_code = (
+        visit.patient.patient_code
+        if visit.patient and visit.patient.patient_code
+        else f"Visit_{visit.id}"
+    )
+    safe_code = re.sub(r"[^A-Za-z0-9_-]+", "_", patient_code).strip("_") or f"Visit_{visit.id}"
+    public_filename = f"NETRA_X_Report_{safe_code}.pdf"
+    storage_filename = f"NETRA_X_Visit_{visit.id}_Report.pdf"
+    pdf_path = Path(
+        PDFReportGenerator.generate_visit_report(
+            visit_id=visit.id,
+            output_filename=storage_filename,
+            db=db,
+        )
+    )
+
+    return FileResponse(
+        str(pdf_path),
+        media_type="application/pdf",
+        filename=public_filename,
+        content_disposition_type="inline",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.post(
     "/visits/{visit_id}/send-report",
     summary="Email Final Verified PDF Report to Patient (SMTP with mailto Fallback)",
@@ -444,7 +521,8 @@ def send_visit_report_email(
             eye_lines.append(line)
 
     public_base = os.environ.get("PUBLIC_BACKEND_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
-    report_url = f"{public_base}/api/visits/{visit.id}/report.pdf"
+    report_token = create_public_report_token(visit.id)
+    report_url = f"{public_base}/api/public/reports/{visit.id}?token={report_token}"
 
     subject = f"NETRA X Retina Clinic - Final Screening Report ({patient_code})"
     summary_parts = [
@@ -606,6 +684,7 @@ def list_followups(
             reminded_at=v.reminded_at,
             visit_status=v.status,
             is_reviewed=is_reviewed,
+            report_token=create_public_report_token(v.id),
             scans=[_serialize_scan(sc) for sc in scans],
         ))
     return items

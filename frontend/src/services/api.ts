@@ -581,6 +581,24 @@ export async function fetchScreeningReportPdfBlob(recordId: string): Promise<Blo
   return res.blob();
 }
 
+export async function fetchVisitPublicReportLink(visitId: number): Promise<{
+  visit_id: number;
+  report_token: string;
+  public_path: string;
+  public_url: string;
+}> {
+  const res = await safeFetch(`${API_ROOT}/visits/${visitId}/public-link`, {
+    method: 'GET',
+    headers: {
+      ...getAuthHeaders(),
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await readApiErrorDetail(res, 'Failed to generate public report link.'));
+  }
+  return res.json();
+}
+
 export async function sendVisitReportEmail(
   visitId: number,
   payload: { recipient_email: string; custom_message?: string }

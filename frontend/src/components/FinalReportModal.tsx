@@ -4,7 +4,6 @@ import {
   FileText,
   Save,
   RefreshCw,
-  MessageSquare,
   Mail,
   CheckCircle2,
   AlertTriangle,
@@ -14,11 +13,13 @@ import {
 } from 'lucide-react';
 import {
   fetchScreeningReportPdfBlob,
+  fetchVisitPublicReportLink,
   fetchVisitReportPdfBlob,
-  resolveAssetUrl,
   sendVisitReportEmail,
   verifyRetinalScan,
 } from '../services/api';
+import { buildPublicSignedReportUrl } from '../utils/phoneUtils';
+import { PatientContactActions } from './PatientContactActions';
 
 export interface FinalReportEditableScan {
   scan_id: number;
@@ -41,6 +42,7 @@ export interface FinalReportVisitContext {
   patientEmail?: string | null;
   nextFollowupDate?: string | null;
   doctorName?: string | null;
+  reportToken?: string | null;
   initialScanId?: number | null;
   scans: FinalReportEditableScan[];
 }
@@ -242,21 +244,21 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
     }
   };
 
-  const getPublicReportLink = (): string => {
-    const relPath = visit.visitId
-      ? `/api/visits/${visit.visitId}/report.pdf`
-      : visit.recordId
-      ? `/api/v1/screenings/${visit.recordId}/report.pdf`
-      : '';
-    if (!relPath) return window.location.origin;
-    const resolved = resolveAssetUrl(relPath) || relPath;
-    if (resolved.startsWith('http://') || resolved.startsWith('https://')) {
-      return resolved;
-    }
-    return `${window.location.origin}${resolved.startsWith('/') ? resolved : `/${resolved}`}`;
-  };
+  const [resolvedToken, setResolvedToken] = useState<string | null>(visit.reportToken || null);
 
-  const buildWhatsAppSummary = (): string => {
+  useEffect(() => {
+    setResolvedToken(visit.reportToken || null);
+    if (visit.visitId && !visit.reportToken) {
+      fetchVisitPublicReportLink(visit.visitId)
+        .then((r) => setResolvedToken(r.report_token))
+        .catch(() => {});
+    }
+  }, [visit.visitId, visit.reportToken]);
+
+  const getPublicReportLink = (): string =>
+    buildPublicSignedReportUrl(visit.visitId, resolvedToken, visit.recordId);
+
+  const buildShareSummaryText = (): string => {
     const code = visit.patientCode || (visit.visitId ? `VISIT-${visit.visitId}` : 'NETRA-X');
     const eyeSummaryLines = localScans.map((sc) => {
       const g = sc.doctor_override_grade ?? sc.predicted_grade ?? sc.ai_icdr_grade ?? 0;
@@ -271,56 +273,18 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
       ...eyeSummaryLines,
       `Next Follow-Up: ${followupDate || 'As advised by specialist'}`,
       clinicalNotes.trim() ? `Doctor Advice: ${clinicalNotes.trim()}` : '',
-      `Report Link: ${getPublicReportLink()}`,
+      `Signed Report Link: ${getPublicReportLink()}`,
     ]
       .filter(Boolean)
       .join('\n');
   };
 
-  const handleSendViaWhatsApp = async () => {
-    setSendNotice(null);
-    const messageText = buildWhatsAppSummary();
-    const filename = `NETRA_X_${visit.patientCode || `Visit_${visit.visitId || 'Report'}`}.pdf`;
-
-    // On supported mobile/desktop Web Share targets, attach the in-memory PDF File directly without downloading
-    if (
-      typeof navigator !== 'undefined' &&
-      typeof navigator.share === 'function' &&
-      pdfBlobRef.current
-    ) {
-      try {
-        const pdfFile = new File([pdfBlobRef.current], filename, { type: 'application/pdf' });
-        const canShareFiles =
-          typeof navigator.canShare === 'function' && navigator.canShare({ files: [pdfFile] });
-        if (canShareFiles) {
-          await navigator.share({
-            files: [pdfFile],
-            title: `NETRA X Final Report — ${visit.patientName}`,
-            text: messageText,
-          });
-          setSendNotice({
-            type: 'success',
-            text: 'Shared in-memory PDF report directly via system share sheet.',
-          });
-          return;
-        }
-      } catch (err: any) {
-        if (err?.name === 'AbortError') return;
-        // Fall through cleanly to wa.me link
-      }
-    }
-
-    const digits = phoneInput.replace(/[^0-9]/g, '');
-    const waBase = digits ? `https://wa.me/${digits}` : 'https://wa.me/';
-    const waUrl = `${waBase}?text=${encodeURIComponent(messageText)}`;
-    window.open(waUrl, '_blank', 'noopener,noreferrer');
-    setSendNotice({
-      type: 'info',
-      text: digits
-        ? `Opened WhatsApp chat for ${phoneInput} with verified summary & report link.`
-        : 'Opened WhatsApp share with verified clinical summary & report link.',
-    });
-  };
+  const modalEyeSummaryLines = localScans.map((sc) => {
+    const g = sc.doctor_override_grade ?? sc.predicted_grade ?? sc.ai_icdr_grade ?? 0;
+    const q = String(sc.quality_status || 'PASS').toUpperCase();
+    if (q !== 'PASS') return `${sc.eye_side}: Retake Required (${q})`;
+    return `${sc.eye_side}: Grade ${g}${sc.recommended_action ? ` (${sc.recommended_action})` : ''}`;
+  });
 
   const handleSendViaEmail = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -337,7 +301,7 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
       const subject = `NETRA X Retina Clinic - Final Screening Report (${visit.patientName})`;
       const mailto = `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent(
         subject
-      )}&body=${encodeURIComponent(buildWhatsAppSummary())}`;
+      )}&body=${encodeURIComponent(buildShareSummaryText())}`;
       window.location.href = mailto;
       return;
     }
@@ -625,7 +589,7 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
                 </p>
               </div>
 
-              {/* WhatsApp Send Block */}
+              {/* WhatsApp & QR Call Block */}
               <div className="p-3.5 rounded-xl bg-slate-950/75 border border-emerald-500/25 space-y-2.5">
                 <label
                   htmlFor="final-report-whatsapp-phone"
@@ -641,14 +605,23 @@ export const FinalReportModal: React.FC<FinalReportModalProps> = ({
                   placeholder="+91 9876543210"
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/15 focus:border-emerald-400 text-xs font-mono text-white placeholder-slate-500 focus:outline-none"
                 />
-                <button
-                  type="button"
-                  onClick={handleSendViaWhatsApp}
-                  className="w-full py-2.5 px-4 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 font-bold text-xs flex items-center justify-center space-x-2 transition"
-                >
-                  <MessageSquare className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Send via WhatsApp</span>
-                </button>
+                <PatientContactActions
+                  mode="diagnostic"
+                  variant="modal"
+                  phone={phoneInput}
+                  patientName={visit.patientName}
+                  patientCode={visit.patientCode}
+                  visitId={visit.visitId}
+                  recordId={visit.recordId}
+                  reportToken={resolvedToken}
+                  doctorName={visit.doctorName}
+                  eyeGradesSummary={modalEyeSummaryLines}
+                  recommendedNextStep={recommendedAction}
+                  nextFollowupDate={followupDate}
+                  getPdfBlob={async () => pdfBlobRef.current}
+                  whatsAppLabel="Send via WhatsApp"
+                  onStatusNotice={setSendNotice}
+                />
               </div>
 
               {/* Email Send Block */}

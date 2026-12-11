@@ -3,8 +3,6 @@ import {
   Stethoscope,
   AlertTriangle,
   CheckCircle2,
-  Phone,
-  MessageSquare,
   Search,
   RefreshCw,
   Send,
@@ -48,6 +46,7 @@ import {
   FinalReportEditableScan,
   FinalReportVisitContext,
 } from './FinalReportModal';
+import { PatientContactActions } from './PatientContactActions';
 
 interface DoctorPortalProps {
   activeSection?: 'queue' | 'machine-capture';
@@ -394,6 +393,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       patientEmail: c.patient?.email,
       nextFollowupDate: c.next_followup_date,
       doctorName: c.reviewed_by_doctor_name || currentUser?.full_name,
+      reportToken: c.report_token,
       initialScanId: preferredScan?.scan_id ?? c.scan_id,
       scans: editableScans,
     });
@@ -1349,24 +1349,32 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
           )}
 
           {selectedCase.patient.phone && (
-            <>
-              <a
-                href={`tel:${selectedCase.patient.phone.replace(/[^0-9+]/g, '')}`}
-                className="inline-flex items-center space-x-1 px-3 py-2 rounded-xl bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/35 text-teal-300 text-xs font-semibold transition"
-              >
-                <Phone className="w-3.5 h-3.5" />
-                <span>Call</span>
-              </a>
-              <a
-                href={`https://wa.me/${selectedCase.patient.phone.replace(/[^0-9]/g, '')}`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center space-x-1 px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-semibold transition"
-              >
-                <MessageSquare className="w-3.5 h-3.5" />
-                <span>WhatsApp</span>
-              </a>
-            </>
+            <PatientContactActions
+              mode="diagnostic"
+              variant="bar"
+              phone={selectedCase.patient.phone}
+              patientName={selectedCase.patient_name}
+              patientCode={selectedCase.patient.patient_code}
+              visitId={selectedCase.visit_id}
+              recordId={selectedCase.record_id}
+              reportToken={selectedCase.report_token}
+              doctorName={
+                selectedCase.reviewed_by_doctor_name ||
+                formatDoctorHeaderName(currentUser?.full_name)
+              }
+              eyeGradesSummary={(selectedCase.visit_scans || []).map((sc) => {
+                const g = sc.doctor_override_grade ?? sc.predicted_grade ?? sc.ai_icdr_grade ?? 0;
+                const q = String(sc.quality_status || 'PASS').toUpperCase();
+                if (q !== 'PASS') return `${sc.eye_side}: Retake Required (${q})`;
+                return `${sc.eye_side}: Grade ${g}${
+                  sc.recommended_action ? ` (${sc.recommended_action})` : ''
+                }`;
+              })}
+              recommendedNextStep={
+                activeScan?.recommended_action || selectedCase.recommended_action
+              }
+              nextFollowupDate={selectedCase.next_followup_date}
+            />
           )}
         </div>
       </div>

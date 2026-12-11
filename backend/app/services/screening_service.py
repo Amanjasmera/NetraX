@@ -23,6 +23,7 @@ from app.models import (
     ActiveLearningLog,
 )
 from app.core.iqa import ImageQualityAssessor
+from app.core.phone_utils import normalize_e164_phone
 from app.ml.clinical_llm import generate_clinical_summary, parse_stored_clinical_summary
 from app.ml.conformal import predict_conformal
 from app.ml.quality_gate import evaluate_quality_gate_detailed
@@ -212,7 +213,7 @@ class ScreeningService:
         gate_reason = iqa["reason"]
 
         # 4. Resolve existing clinic Patient or create a new patient record in PostgreSQL
-        clean_phone = (patient_phone.strip() or None) if isinstance(patient_phone, str) else None
+        clean_phone = normalize_e164_phone(patient_phone) if isinstance(patient_phone, str) else None
         clean_email = (patient_email.strip() or None) if isinstance(patient_email, str) else None
         patient = None
         if patient_id is not None:

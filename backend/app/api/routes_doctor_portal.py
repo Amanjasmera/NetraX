@@ -19,6 +19,7 @@ from app.database import get_db
 from app.ml.clinical_llm import parse_stored_clinical_summary
 from app.models import Screening, Patient, Visit, RetinalScan, DoctorReview, User, ClinicDevice
 from app.core.auth import require_doctor, get_optional_current_user
+from app.core.phone_utils import create_public_report_token
 from app.schemas import (
     DoctorStatsResponse,
     DoctorQueueItem,
@@ -362,6 +363,7 @@ def get_doctor_review_queue(
             created_at=s.created_at.isoformat() if s.created_at else None,
             referral_urgency=s.referral_urgency or "ROUTINE",
             status=s.status or "ANALYZED",
+            report_token=create_public_report_token(visit.id) if visit else None,
             visit_scans=sibling_scans,
         ))
 

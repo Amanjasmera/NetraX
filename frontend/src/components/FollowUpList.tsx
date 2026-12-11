@@ -1,9 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CalendarClock,
-  Phone,
-  Copy,
-  Check,
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
@@ -17,6 +14,7 @@ import {
   FinalReportEditableScan,
   FinalReportVisitContext,
 } from './FinalReportModal';
+import { PatientContactActions } from './PatientContactActions';
 
 const WINDOW_TABS: { key: FollowUpWindow; label: string }[] = [
   { key: 'all', label: 'All Scheduled' },
@@ -38,7 +36,6 @@ export const FollowUpList: React.FC<FollowUpListProps> = ({
   const [items, setItems] = useState<FollowUpItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [copiedVisitId, setCopiedVisitId] = useState<number | null>(null);
   const [updatingId, setUpdatingId] = useState<number | null>(null);
   const [reportModalVisit, setReportModalVisit] = useState<FinalReportVisitContext | null>(null);
 
@@ -62,6 +59,7 @@ export const FollowUpList: React.FC<FollowUpListProps> = ({
       patientPhone: item.phone,
       patientEmail: item.patient_email,
       nextFollowupDate: item.next_followup_date,
+      reportToken: item.report_token,
       scans,
     });
   };
@@ -94,23 +92,11 @@ export const FollowUpList: React.FC<FollowUpListProps> = ({
     }
   }, [isActive, refreshTrigger]);
 
-  const handleCopyPhone = async (visitId: number, phone?: string | null) => {
-    if (!phone) return;
-    try {
-      await navigator.clipboard.writeText(phone);
-      setCopiedVisitId(visitId);
-      window.setTimeout(() => {
-        setCopiedVisitId((prev) => (prev === visitId ? null : prev));
-      }, 1800);
-    } catch {
-      // Clipboard blocked in non-HTTPS contexts
-    }
-  };
-
-  const handleToggleReminder = async (item: FollowUpItem) => {
+  const handleToggleReminder = async (item: FollowUpItem, forceCalled?: boolean) => {
     try {
       setUpdatingId(item.visit_id);
-      const res = await updateVisitReminderStatus(item.visit_id, !item.reminder_called);
+      const nextCalled = forceCalled !== undefined ? forceCalled : !item.reminder_called;
+      const res = await updateVisitReminderStatus(item.visit_id, nextCalled);
       setItems((prev) =>
         prev.map((row) =>
           row.visit_id === item.visit_id
@@ -249,27 +235,20 @@ export const FollowUpList: React.FC<FollowUpListProps> = ({
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         {item.phone ? (
-                          <div className="flex items-center space-x-2">
-                            <a
-                              href={`tel:${item.phone.replace(/[^0-9+]/g, '')}`}
-                              className="inline-flex items-center space-x-1 text-sky-300 hover:text-sky-200 font-mono font-medium"
-                            >
-                              <Phone className="w-3.5 h-3.5" />
-                              <span>{item.phone}</span>
-                            </a>
-                            <button
-                              type="button"
-                              onClick={() => handleCopyPhone(item.visit_id, item.phone)}
-                              className="p-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-white/10 text-slate-300 hover:text-white transition"
-                              title="Copy phone number"
-                            >
-                              {copiedVisitId === item.visit_id ? (
-                                <Check className="w-3 h-3 text-emerald-400" />
-                              ) : (
-                                <Copy className="w-3 h-3" />
-                              )}
-                            </button>
-                          </div>
+                          <PatientContactActions
+                            mode="reminder"
+                            variant="table-row"
+                            phone={item.phone}
+                            patientName={item.full_name}
+                            patientCode={item.patient_code}
+                            visitId={item.visit_id}
+                            reportToken={item.report_token}
+                            lastVerifiedGrade={item.last_verified_grade}
+                            recommendedNextStep={item.recommended_action}
+                            nextFollowupDate={item.next_followup_date}
+                            reminderCalled={item.reminder_called}
+                            onMarkReminded={() => handleToggleReminder(item, true)}
+                          />
                         ) : (
                           <span className="text-slate-500">No phone</span>
                         )}

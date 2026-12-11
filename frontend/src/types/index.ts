@@ -389,6 +389,7 @@ export interface DoctorQueueItem {
   created_at?: string | null;
   referral_urgency?: string;
   status?: string;
+  report_token?: string | null;
   visit_scans?: DoctorQueueScanItem[];
 }
 
@@ -447,6 +448,7 @@ export interface FollowUpItem {
   reminded_at?: string | null;
   visit_status: string;
   is_reviewed?: boolean;
+  report_token?: string | null;
   scans?: RetinalScanSummary[];
 }
 

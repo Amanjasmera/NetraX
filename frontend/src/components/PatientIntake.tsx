@@ -26,6 +26,12 @@ import {
   uploadAndAnalyzeScreening,
 } from '../services/api';
 import { runClientFundusIqa } from '../utils/clientIqa';
+import {
+  COUNTRY_CODES,
+  sanitizeCountryCode,
+  splitPhoneIntoCountryAndLocal,
+  validateClinicPhone,
+} from '../utils/phoneUtils';
 
 export const RECEPTION_DRAFT_STORAGE_KEY = 'netrax_reception_draft_v1';
 
@@ -43,6 +49,8 @@ interface ReceptionDraftState {
   name: string;
   age: string;
   gender: string;
+  countryCode: string;
+  customCountryCode: string;
   phone: string;
   diabetesYears: string;
   bloodSugar: string;
@@ -160,7 +168,25 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     initialDraft.age ?? (initialPatient.age > 0 ? String(initialPatient.age) : '')
   );
   const [gender, setGender] = useState(initialDraft.gender ?? initialPatient.gender ?? 'Male');
-  const [phone, setPhone] = useState(initialDraft.phone ?? initialPatient.phone ?? '');
+  const initialPhoneSplit = splitPhoneIntoCountryAndLocal(
+    initialDraft.phone ?? initialPatient.phone ?? ''
+  );
+  const initialCountryKnown = COUNTRY_CODES.some(
+    (c) => c.code !== 'CUSTOM' && c.code === (initialDraft.countryCode || initialPhoneSplit.countryCode)
+  );
+  const [countryCode, setCountryCode] = useState<string>(
+    initialDraft.countryCode
+      ? initialDraft.countryCode
+      : initialCountryKnown
+      ? initialPhoneSplit.countryCode
+      : 'CUSTOM'
+  );
+  const [customCountryCode, setCustomCountryCode] = useState<string>(
+    initialDraft.customCountryCode ??
+      (!initialCountryKnown ? initialPhoneSplit.countryCode : '+91')
+  );
+  const [phone, setPhone] = useState<string>(initialPhoneSplit.localNumber);
+  const [phoneTouched, setPhoneTouched] = useState<boolean>(false);
   const [diabetesYears, setDiabetesYears] = useState(
     initialDraft.diabetesYears ??
       (initialPatient.diabetesYears !== null && initialPatient.diabetesYears !== undefined
@@ -198,6 +224,8 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
         name,
         age,
         gender,
+        countryCode,
+        customCountryCode,
         phone,
         diabetesYears,
         bloodSugar,
@@ -218,6 +246,8 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     name,
     age,
     gender,
+    countryCode,
+    customCountryCode,
     phone,
     diabetesYears,
     bloodSugar,
@@ -275,6 +305,10 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     const resolvedAge = p.age ? String(p.age) : '';
     const resolvedGender = p.gender || 'Male';
     const resolvedPhone = p.phone || '';
+    const splitPhone = splitPhoneIntoCountryAndLocal(resolvedPhone);
+    const knownCc = COUNTRY_CODES.some(
+      (c) => c.code !== 'CUSTOM' && c.code === splitPhone.countryCode
+    );
     const resolvedYears =
       p.diabetes_duration_years !== null && p.diabetes_duration_years !== undefined
         ? String(p.diabetes_duration_years)
@@ -292,7 +326,10 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     setName(resolvedName);
     setAge(resolvedAge);
     setGender(resolvedGender);
-    setPhone(resolvedPhone);
+    setCountryCode(knownCc ? splitPhone.countryCode : 'CUSTOM');
+    setCustomCountryCode(splitPhone.countryCode);
+    setPhone(splitPhone.localNumber);
+    setPhoneTouched(false);
     setDiabetesYears(resolvedYears);
     setBloodSugar(resolvedSugar);
     setBloodPressure(resolvedBp);
@@ -327,7 +364,10 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     setName('');
     setAge('');
     setGender('Male');
+    setCountryCode('+91');
+    setCustomCountryCode('+91');
     setPhone('');
+    setPhoneTouched(false);
     setDiabetesYears('');
     setBloodSugar('');
     setBloodPressure('');
@@ -404,10 +444,15 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
   const hasBlockedRetakeEye = odState === 'retake' || osState === 'retake' || odState === 'error' || osState === 'error';
   const isCheckingAnyEye = odState === 'checking' || osState === 'checking';
 
+  const effectiveCountryCode =
+    countryCode === 'CUSTOM' ? sanitizeCountryCode(customCountryCode) : countryCode;
+  const phoneValidation = validateClinicPhone(phone, effectiveCountryCode);
+  const showPhoneError = Boolean((phoneTouched || phone.trim().length > 0) && !phoneValidation.valid);
+
   const canSubmitVisit =
     Boolean(name.trim()) &&
     Boolean(age.trim()) &&
-    Boolean(phone.trim()) &&
+    phoneValidation.valid &&
     hasAnyPassEye &&
     !hasBlockedRetakeEye &&
     !isCheckingAnyEye &&
@@ -418,7 +463,13 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
     setSubmitError(null);
 
     if (!name.trim() || !phone.trim() || !age.trim()) {
+      setPhoneTouched(true);
       setSubmitError('Full Name, Age, and Phone Number are required before pushing scans.');
+      return;
+    }
+    if (!phoneValidation.valid) {
+      setPhoneTouched(true);
+      setSubmitError(phoneValidation.error || 'Enter a valid 10-digit mobile number.');
       return;
     }
     if (hasBlockedRetakeEye) {
@@ -438,12 +489,13 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
 
     setSubmitting(true);
     try {
+      const e164Phone = phoneValidation.e164;
       const patientPayload = {
         patient_code: !patientId && patientCode.trim() ? patientCode.trim() : undefined,
         full_name: name.trim(),
         age: parsedAge,
         gender,
-        phone: phone.trim(),
+        phone: e164Phone,
         diabetes_years: parsedDiabetesYears,
         blood_sugar: bloodSugar.trim() || null,
         blood_pressure: bloodPressure.trim() || null,
@@ -478,7 +530,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
         fd.append('age', String(savedPatient.age));
         fd.append('gender', savedPatient.gender);
         fd.append('eye_side', eyeItem.side);
-        fd.append('patient_phone', savedPatient.phone || phone.trim());
+        fd.append('patient_phone', savedPatient.phone || e164Phone);
         fd.append('patient_id', String(resolvedPatientId));
         if (sharedVisitId !== undefined) {
           fd.append('visit_id', String(sharedVisitId));
@@ -506,7 +558,7 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
         name: savedPatient.full_name,
         age: savedPatient.age,
         gender: savedPatient.gender,
-        phone: savedPatient.phone || phone.trim(),
+        phone: savedPatient.phone || e164Phone,
         diabetesYears: savedPatient.diabetes_years ?? parsedDiabetesYears,
         bloodSugar: savedPatient.blood_sugar || bloodSugar.trim(),
         bloodPressure: savedPatient.blood_pressure || bloodPressure.trim(),
@@ -876,18 +928,57 @@ export const PatientIntake: React.FC<PatientIntakeProps> = ({
               <label htmlFor="patient-phone" className="block text-xs font-medium text-slate-300 mb-1">
                 Phone Number <span className="text-rose-400">*</span>
               </label>
-              <div className="relative">
-                <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  id="patient-phone"
-                  type="tel"
-                  required
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder="+91 9876543210"
-                  className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border border-white/15 focus:border-sky-400 text-xs text-white placeholder-slate-500 focus:outline-none"
-                />
+              <div className="flex items-stretch gap-1.5">
+                <select
+                  aria-label="Country Code"
+                  value={countryCode}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setCountryCode(next);
+                    if (next !== 'CUSTOM') setCustomCountryCode(next);
+                  }}
+                  className="px-2 py-2 rounded-xl bg-slate-950 border border-white/15 focus:border-sky-400 text-[11px] font-mono text-white focus:outline-none shrink-0"
+                >
+                  {COUNTRY_CODES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+                {countryCode === 'CUSTOM' && (
+                  <input
+                    type="text"
+                    aria-label="Custom Country Code"
+                    value={customCountryCode}
+                    onChange={(e) => setCustomCountryCode(e.target.value)}
+                    placeholder="+91"
+                    className="w-16 px-2 py-2 rounded-xl bg-slate-950 border border-white/15 focus:border-sky-400 text-xs font-mono text-white focus:outline-none shrink-0"
+                  />
+                )}
+                <div className="relative flex-1 min-w-0">
+                  <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="patient-phone"
+                    type="tel"
+                    inputMode="numeric"
+                    required
+                    value={phone}
+                    onBlur={() => setPhoneTouched(true)}
+                    onChange={(e) => setPhone(e.target.value)}
+                    placeholder={effectiveCountryCode === '+91' ? '9876543210' : 'Mobile number'}
+                    className={`w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border text-xs font-mono text-white placeholder-slate-500 focus:outline-none ${
+                      showPhoneError
+                        ? 'border-rose-500/70 focus:border-rose-400'
+                        : 'border-white/15 focus:border-sky-400'
+                    }`}
+                  />
+                </div>
               </div>
+              {showPhoneError && (
+                <p className="mt-1 text-[11px] font-medium text-rose-400">
+                  {phoneValidation.error}
+                </p>
+              )}
             </div>
 
             <div className="sm:col-span-2">
