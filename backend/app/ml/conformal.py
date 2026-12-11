@@ -56,12 +56,16 @@ class ConformalPredictionResult:
     model_name: str
     updated_at: Optional[str]
     config_source: str
+    confidence_pct: float = 0.0
+    uncertainty_pct: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "predicted_grade": self.predicted_grade,
             "prediction_set": self.prediction_set,
             "uncertainty_score": self.uncertainty_score,
+            "confidence_pct": self.confidence_pct,
+            "uncertainty_pct": self.uncertainty_pct,
             "needs_doctor_review": self.needs_doctor_review,
             "q_hat": self.q_hat,
             "alpha": self.alpha,
@@ -172,10 +176,15 @@ class SplitConformalPredictor:
             or uncertainty_score >= threshold
         )
 
+        confidence_pct = round(max(0.0, min(100.0, float(p[predicted_grade]) * 100.0)), 1)
+        uncertainty_pct = round(max(0.0, min(100.0, float(uncertainty_score) * 100.0)), 1)
+
         return ConformalPredictionResult(
             predicted_grade=predicted_grade,
             prediction_set=prediction_set,
             uncertainty_score=uncertainty_score,
+            confidence_pct=confidence_pct,
+            uncertainty_pct=uncertainty_pct,
             needs_doctor_review=needs_doctor_review,
             q_hat=round(self.q_hat, 6),
             alpha=round(self.alpha, 4),

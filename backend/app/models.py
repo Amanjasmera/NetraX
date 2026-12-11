@@ -687,9 +687,11 @@ class PredictionResponse(BaseModel):
     predicted_grade: int
     grade_name: str
     confidence: float
+    confidence_pct: float = 0.0
     class_probabilities: Dict[str, float]
     entropy: float
     uncertainty_score: float = 0.0
+    uncertainty_pct: float = 0.0
     prediction_set: Optional[List[int]] = None
     requires_manual_doctor_review: bool = False
     needs_doctor_review: bool = False
@@ -946,7 +948,9 @@ class ScreeningDetailResponse(BaseModel):
     report_pdf_url: Optional[str] = None
 
     # Clinical Stratification & Uncertainty Fields
+    confidence_pct: float = 0.0
     uncertainty_score: float = 0.0
+    uncertainty_pct: float = 0.0
     requires_manual_doctor_review: bool = False
     systemic_risk: str = "Low Systemic Risk"
     next_screening_interval: str = "12 Months (Annual Screening)"

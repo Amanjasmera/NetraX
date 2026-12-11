@@ -316,6 +316,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [dragStart, setDragStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [heatmapOpacity, setHeatmapOpacity] = useState<number>(75);
+  const [viewerOverlayMode, setViewerOverlayMode] = useState<'heatmap' | 'outline'>('heatmap');
 
   // Doctor Sign-Off & Action Form State
   const [decisionMode, setDecisionMode] = useState<'agree' | 'override'>('agree');
@@ -1124,21 +1125,55 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
       : inspectIsRetake
       ? []
       : [inspectAiGrade];
-  const inspectLowConfidence = Boolean(
-    activeScan?.needs_doctor_review ??
-      eyeRow.needs_doctor_review ??
-      eyeRow.is_uncertain ??
-      inspectPredSet.length > 1
-  );
   const inspectClinicalSummary = activeScan?.clinical_summary ?? eyeRow.clinical_summary ?? null;
   const inspectUncertainty =
     activeScan?.uncertainty_score ?? eyeRow.uncertainty_score ?? eyeRow.entropy ?? 0;
+
+  const inspectUncertaintyPct = (() => {
+    const rawPct = activeScan?.uncertainty_pct ?? eyeRow.uncertainty_pct;
+    if (typeof rawPct === 'number' && !Number.isNaN(rawPct)) {
+      return Number(Math.min(Math.max(rawPct, 0), 100).toFixed(1));
+    }
+    const normalized = inspectUncertainty <= 1 ? inspectUncertainty * 100 : inspectUncertainty;
+    return Number(Math.min(Math.max(normalized, 0), 100).toFixed(1));
+  })();
+
+  const inspectConfidencePct = (() => {
+    const directPct = activeScan?.confidence_pct ?? eyeRow.confidence_pct;
+    if (typeof directPct === 'number' && directPct > 0 && !Number.isNaN(directPct)) {
+      return Number(Math.min(Math.max(directPct, 0), 100).toFixed(1));
+    }
+    const rawConf =
+      activeScan?.confidence ??
+      (activeScan?.scan_id === eyeRow.scan_id ? eyeRow.model_confidence : undefined) ??
+      eyeRow.model_confidence ??
+      0;
+    if (!rawConf || Number.isNaN(rawConf) || rawConf <= 0) return 0;
+    const pct = rawConf <= 1 ? rawConf * 100 : rawConf;
+    return Number(Math.min(Math.max(pct, 0), 100).toFixed(1));
+  })();
+
+  const inspectUncertaintyTier: 'low' | 'moderate' | 'high' =
+    inspectUncertaintyPct < 25 ? 'low' : inspectUncertaintyPct <= 45 ? 'moderate' : 'high';
+
+  const inspectLowConfidence = Boolean(
+    (activeScan?.needs_doctor_review ??
+      eyeRow.needs_doctor_review ??
+      eyeRow.is_uncertain ??
+      inspectPredSet.length > 1) ||
+      inspectUncertaintyPct >= 25.0
+  );
 
   const rawUrl = activeScan?.original_image_url || eyeRow.raw_image_url;
   const heatmapUrl = activeScan?.gradcam_image_url || eyeRow.heatmap_image_url;
 
   const eyeRecId = activeScan?.screening_record_id || eyeRow.record_id;
   const cachedLesions = eyeRecId ? lesionCache[eyeRecId] : undefined;
+  const lesionMaskUrl =
+    activeScan?.lesion_mask_url ||
+    cachedLesions?.mask_url ||
+    (activeScan?.scan_id === eyeRow.scan_id ? eyeRow.lesion_mask_url : null) ||
+    null;
   const maCount = cachedLesions?.microaneurysm_count ?? 0;
   const hemCount = cachedLesions?.hemorrhage_count ?? 0;
   const hardExCount = cachedLesions?.hard_exudate_count ?? eyeRow.hard_exudates ?? 0;
@@ -1147,6 +1182,35 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const targetEyeCode =
     activeScan?.eye_side ||
     (String(eyeRow.eye_side || '').toUpperCase().includes('OS') ? 'OS' : 'OD');
+  const targetEyeLabel = targetEyeCode === 'OS' ? 'Left Eye' : 'Right Eye';
+  const inspectStageName =
+    eyeRow.stage_label ||
+    ICDR_GRADE_OPTIONS.find((opt) => opt.grade === inspectAiGrade)
+      ?.label.split('—')[1]
+      ?.trim() ||
+    'Evaluated';
+  const detectedLesionLabels = [
+    maCount > 0 ? 'microaneurysms' : null,
+    hemCount > 0 ? 'retinal hemorrhages' : null,
+    hardExCount > 0 ? 'hard exudates' : null,
+    softExCount > 0 ? 'soft exudates' : null,
+  ].filter(Boolean) as string[];
+  const plainLesionFindings =
+    inspectClinicalSummary?.source === 'local_llm' && inspectClinicalSummary.clinical_impression
+      ? inspectClinicalSummary.clinical_impression
+      : detectedLesionLabels.length > 0
+      ? `Detected ${
+          detectedLesionLabels.length === 1
+            ? detectedLesionLabels[0]
+            : detectedLesionLabels.length === 2
+            ? `${detectedLesionLabels[0]} and ${detectedLesionLabels[1]}`
+            : `${detectedLesionLabels.slice(0, -1).join(', ')}, and ${detectedLesionLabels[detectedLesionLabels.length - 1]}`
+        }${inspectAiGrade >= 2 ? ' requiring specialist intervention.' : ' for clinical correlation.'}`
+      : inspectClinicalSummary?.clinical_impression &&
+        !/\d+\s+suspected/i.test(inspectClinicalSummary.clinical_impression)
+      ? inspectClinicalSummary.clinical_impression
+      : 'No focal microaneurysms, hemorrhages, or exudates detected on automated scan.';
+  const activeOverlayUrl = viewerOverlayMode === 'outline' ? lesionMaskUrl : heatmapUrl;
 
   // Next pending patient (excluding current visit) & sibling unverified eye on current visit
   const currentKey = getVisitKey(selectedCase);
@@ -1210,9 +1274,9 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                 ({selectedCase.age} yrs, {selectedCase.gender})
               </span>
             )}
-            {inspectLowConfidence && (
+            {inspectLowConfidence && !inspectIsRetake && (
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/50">
-                Low Confidence – Doctor Review Required
+                Low Confidence (Uncertainty {inspectUncertaintyPct.toFixed(1)}%) – Doctor Review Required
               </span>
             )}
           </div>
@@ -1357,14 +1421,14 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs">
-            {/* Interactive Heatmap Opacity Slider & Scale Legend */}
+            {/* Interactive Overlay Opacity Slider & Scale Legend */}
             <div className="flex items-center space-x-2.5 px-3 py-1.5 rounded-xl bg-slate-950/90 border border-slate-800">
               <span className="text-[11px] font-medium text-slate-300 whitespace-nowrap">
-                Heatmap Opacity
+                Overlay Opacity
               </span>
               <input
                 type="range"
-                aria-label="Heatmap Opacity"
+                aria-label="Overlay Opacity"
                 min={0}
                 max={100}
                 value={heatmapOpacity}
@@ -1374,14 +1438,16 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
               <span className="font-mono text-[11px] font-bold text-amber-300 w-9 text-right">
                 {heatmapOpacity}%
               </span>
-              <div className="hidden xl:flex items-center space-x-1.5 pl-2 border-l border-slate-800">
-                <span className="text-[10px] text-slate-400">Low</span>
-                <span
-                  aria-hidden="true"
-                  className="w-14 h-2 rounded-full bg-gradient-to-r from-slate-800 via-amber-400 to-rose-500 border border-white/10"
-                />
-                <span className="text-[10px] font-semibold text-rose-300">Focal Hotspot</span>
-              </div>
+              {viewerOverlayMode === 'heatmap' && (
+                <div className="hidden xl:flex items-center space-x-1.5 pl-2 border-l border-slate-800">
+                  <span className="text-[10px] text-slate-400">Low</span>
+                  <span
+                    aria-hidden="true"
+                    className="w-14 h-2 rounded-full bg-gradient-to-r from-slate-800 via-amber-400 to-rose-500 border border-white/10"
+                  />
+                  <span className="text-[10px] font-semibold text-rose-300">Focal Hotspot</span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center space-x-2">
@@ -1479,21 +1545,53 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
             </div>
           </div>
 
-          {/* Right Panel: Focal Grad-CAM Heatmap Layered Over Original Fundus */}
+          {/* Right Panel: Focal Lesion-Guided Grad-CAM or Lesion Outline Overlay */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs font-semibold text-slate-300 px-0.5 gap-2">
-              <span>Grad-CAM Lesion Heatmap ({targetEyeCode})</span>
+            <div className="flex flex-wrap items-center justify-between text-xs font-semibold text-slate-300 px-0.5 gap-2">
               <div className="flex items-center space-x-2">
-                <div className="flex xl:hidden items-center space-x-1">
-                  <span className="text-[10px] text-slate-400">Low</span>
-                  <span
-                    aria-hidden="true"
-                    className="w-10 h-1.5 rounded-full bg-gradient-to-r from-slate-800 via-amber-400 to-rose-500"
-                  />
-                  <span className="text-[10px] text-rose-300">Focal Hotspot</span>
+                <span>
+                  {viewerOverlayMode === 'outline'
+                    ? `Lesion Outline Map (${targetEyeCode})`
+                    : `Focal Grad-CAM Heatmap (${targetEyeCode})`}
+                </span>
+                <div className="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setViewerOverlayMode('heatmap')}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                      viewerOverlayMode === 'heatmap'
+                        ? 'bg-amber-500/20 text-amber-200 border border-amber-400/50'
+                        : 'text-slate-400 hover:text-white border border-transparent'
+                    }`}
+                  >
+                    Focal Heatmap
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewerOverlayMode('outline')}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                      viewerOverlayMode === 'outline'
+                        ? 'bg-sky-500/20 text-sky-200 border border-sky-400/50'
+                        : 'text-slate-400 hover:text-white border border-transparent'
+                    }`}
+                  >
+                    Lesion Outline
+                  </button>
                 </div>
+              </div>
+              <div className="flex items-center space-x-2">
+                {viewerOverlayMode === 'heatmap' && (
+                  <div className="flex xl:hidden items-center space-x-1">
+                    <span className="text-[10px] text-slate-400">Low</span>
+                    <span
+                      aria-hidden="true"
+                      className="w-10 h-1.5 rounded-full bg-gradient-to-r from-slate-800 via-amber-400 to-rose-500"
+                    />
+                    <span className="text-[10px] text-rose-300">Focal Hotspot</span>
+                  </div>
+                )}
                 <span className="text-[11px] text-slate-500 hidden sm:inline">
-                  Focal Overlay ({heatmapOpacity}%)
+                  Opacity ({heatmapOpacity}%)
                 </span>
               </div>
             </div>
@@ -1506,7 +1604,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                 zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
               }`}
             >
-              {heatmapUrl ? (
+              {activeOverlayUrl ? (
                 <>
                   {rawUrl && (
                     <img
@@ -1522,8 +1620,12 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                     />
                   )}
                   <img
-                    src={resolveAssetUrl(heatmapUrl)}
-                    alt={`Grad-CAM Lesion Heatmap (${targetEyeCode})`}
+                    src={resolveAssetUrl(activeOverlayUrl)}
+                    alt={
+                      viewerOverlayMode === 'outline'
+                        ? `Lesion Outline (${targetEyeCode})`
+                        : `Focal Grad-CAM Heatmap (${targetEyeCode})`
+                    }
                     draggable={false}
                     style={{
                       opacity: heatmapOpacity / 100,
@@ -1539,6 +1641,8 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                 <span className="text-xs text-slate-500 px-4 text-center">
                   {inspectIsRetake
                     ? `Retake requested (${inspectQualityStatus}) — heatmap skipped`
+                    : viewerOverlayMode === 'outline'
+                    ? 'Lesion outline map unavailable for this scan — switch to Focal Heatmap'
                     : 'Grad-CAM heatmap unavailable'}
                 </span>
               )}
@@ -1649,44 +1753,88 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/50">
                   Uncertain — Possible Grades: [{inspectPredSet.join(', ')}]
                 </span>
+              ) : inspectUncertaintyTier !== 'low' ? (
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/50">
+                  Uncertainty {inspectUncertaintyPct.toFixed(1)}% — Review Suggested
+                </span>
               ) : (
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
-                  High Certainty — Grade {inspectPredSet[0] ?? inspectAiGrade}
+                  High Confidence — Grade {inspectPredSet[0] ?? inspectAiGrade}
                 </span>
               )}
             </div>
 
-            {/* 2 Clean AI Metric Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800/80">
+            {inspectLowConfidence && !inspectIsRetake && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/15 border border-amber-400/45 text-xs font-semibold text-amber-200 flex items-center space-x-2">
+                <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+                <span>
+                  Low Confidence (Uncertainty {inspectUncertaintyPct.toFixed(1)}%) – Doctor Review Required
+                </span>
+              </div>
+            )}
+
+            {/* 3 Clean AI Metric Cards: Stage, Confidence, Uncertainty */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
                 <span className="text-[11px] text-slate-400 block">AI Suggested Stage</span>
-                <span className="font-bold text-base sm:text-lg text-white mt-1 block">
-                  {inspectIsRetake
-                    ? '—'
-                    : `Grade ${inspectAiGrade} — ${
-                        eyeRow.stage_label ||
-                        ICDR_GRADE_OPTIONS.find((opt) => opt.grade === inspectAiGrade)
-                          ?.label.split('—')[1]
-                          ?.trim() ||
-                        'Evaluated'
-                      }`}
+                <span className="font-bold text-sm sm:text-base text-white mt-1 block leading-snug">
+                  {inspectIsRetake ? '—' : `Grade ${inspectAiGrade} — ${inspectStageName}`}
                 </span>
               </div>
 
-              <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800/80">
-                <span className="text-[11px] text-slate-400 block">AI Certainty</span>
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
+                <span className="text-[11px] text-slate-400 block">AI Confidence</span>
                 {inspectIsRetake ? (
-                  <span className="font-bold text-base text-rose-300 mt-1 block">
+                  <span className="font-bold text-sm text-rose-300 mt-1 block">
                     Retake Required
                   </span>
-                ) : inspectPredSet.length > 1 ? (
-                  <span className="font-bold text-base text-amber-300 mt-1 block">
-                    Possible Grades: [{inspectPredSet.join(', ')}]
-                  </span>
                 ) : (
-                  <span className="font-bold text-base text-emerald-300 mt-1 block">
-                    High Certainty
-                  </span>
+                  <div className="mt-1 space-y-1">
+                    <span className="font-bold text-base sm:text-lg text-sky-300 font-mono block">
+                      {inspectConfidencePct.toFixed(1)}%
+                    </span>
+                    {inspectPredSet.length > 1 && (
+                      <span className="inline-block px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-200 border border-amber-400/40">
+                        Conformal Set: [{inspectPredSet.join(', ')}]
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
+                <span className="text-[11px] text-slate-400 block">Uncertainty</span>
+                {inspectIsRetake ? (
+                  <span className="font-bold text-sm text-slate-400 mt-1 block">—</span>
+                ) : (
+                  <div className="mt-1 space-y-1">
+                    <span
+                      className={`font-bold text-base sm:text-lg font-mono block ${
+                        inspectUncertaintyTier === 'low'
+                          ? 'text-emerald-300'
+                          : inspectUncertaintyTier === 'moderate'
+                          ? 'text-amber-300'
+                          : 'text-rose-300'
+                      }`}
+                    >
+                      {inspectUncertaintyPct.toFixed(1)}%
+                    </span>
+                    <span
+                      className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                        inspectUncertaintyTier === 'low'
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                          : inspectUncertaintyTier === 'moderate'
+                          ? 'bg-amber-500/15 text-amber-200 border-amber-400/45'
+                          : 'bg-rose-500/15 text-rose-200 border-rose-500/45'
+                      }`}
+                    >
+                      {inspectUncertaintyTier === 'low'
+                        ? 'Low Uncertainty'
+                        : inspectUncertaintyTier === 'moderate'
+                        ? 'Moderate'
+                        : 'High Uncertainty'}
+                    </span>
+                  </div>
                 )}
               </div>
             </div>
@@ -1724,11 +1872,11 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
             </div>
           </div>
 
-          {/* Grounded Clinical Impression & Suggested Protocol */}
-          <div className="p-4 rounded-xl bg-slate-950/85 border border-sky-500/20 text-xs space-y-2">
-            <div className="flex items-center justify-between gap-2">
+          {/* 3-Line Scannable Clinical Situation Brief */}
+          <div className="p-4 rounded-xl bg-slate-950/85 border border-sky-500/20 text-xs space-y-2.5">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800/80">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
-                Grounded Clinical Impression
+                Clinical Situation Brief
               </span>
               {inspectClinicalSummary?.source && (
                 <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-900 text-slate-300 border border-slate-800">
@@ -1736,21 +1884,37 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                 </span>
               )}
             </div>
-            <p className="text-slate-200 leading-relaxed">
-              {inspectClinicalSummary?.clinical_impression ||
-                (inspectPredSet.length > 1
-                  ? `Borderline features between ${inspectPredSet
-                      .map((g) => `Grade ${g}`)
-                      .join(' and ')}; clinician verification recommended.`
-                  : `AI screens as ICDR Grade ${inspectAiGrade} with high single-grade certainty.`)}
-            </p>
-            <p className="text-[11px] text-teal-300/95 pt-1.5 border-t border-slate-800/80">
-              <b>Suggested Protocol:</b>{' '}
-              {inspectClinicalSummary?.recommended_next_step ||
-                (inspectAiGrade >= 2 || inspectPredSet.length > 1
-                  ? 'Ophthalmologist evaluation recommended.'
-                  : 'Continue routine annual retinal screening.')}
-            </p>
+            <div className="space-y-1.5 text-slate-200 leading-relaxed">
+              <p>
+                <b className="text-slate-300">Severity &amp; Certainty:</b>{' '}
+                {inspectIsRetake
+                  ? `${targetEyeLabel} (${targetEyeCode}): Image retake required (${inspectQualityStatus}).`
+                  : `${targetEyeLabel} (${targetEyeCode}): Grade ${inspectAiGrade} (${inspectStageName}) • Confidence ${inspectConfidencePct.toFixed(
+                      1
+                    )}% (Uncertainty ${inspectUncertaintyPct.toFixed(1)}%)${
+                      inspectPredSet.length > 1
+                        ? ` • Possible Grades [${inspectPredSet.join(', ')}]`
+                        : ''
+                    }.`}
+              </p>
+              <p>
+                <b className="text-slate-300">Key Retinal Findings:</b>{' '}
+                {inspectIsRetake
+                  ? 'Retinal biomarker evaluation skipped pending clear image capture.'
+                  : plainLesionFindings}
+              </p>
+              <p className="text-teal-300/95">
+                <b className="text-teal-200">Recommended Action:</b>{' '}
+                {inspectIsRetake
+                  ? 'Re-capture focused fundus image in dim room and re-submit.'
+                  : inspectClinicalSummary?.recommended_next_step ||
+                    (inspectAiGrade >= 4
+                      ? 'Urgent vitreoretinal specialist evaluation / OCT / Anti-VEGF or Laser within 48–72 hours.'
+                      : inspectAiGrade >= 2 || inspectPredSet.length > 1
+                      ? 'Ophthalmologist evaluation recommended.'
+                      : 'Continue routine annual retinal screening.')}
+              </p>
+            </div>
           </div>
         </div>
 

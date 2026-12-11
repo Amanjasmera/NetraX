@@ -111,38 +111,40 @@ class MicrovasculatureLesionDetector:
             "is_verified_model": False
         }
 
-        # 9. RGBA Layer Overlay for Frontend Studio
+        # 9. Clean RGBA Lesion Outline Overlay for Interactive Viewer Toggle
         overlay_bgra = np.zeros((h, w, 4), dtype=np.uint8)
 
-        # Microaneurysms: Vivid Cyan
+        # Microaneurysms: Vivid Cyan crisp outline rings
         for c in valid_ma:
             (x, y), r = cv2.minEnclosingCircle(c)
             center = (int(x), int(y))
-            rad = max(3, int(r) + 2)
-            cv2.circle(overlay_bgra, center, rad, (255, 220, 0, 230), -1)
-            cv2.circle(overlay_bgra, center, rad + 1, (255, 255, 255, 255), 1)
+            rad = max(4, int(r) + 2)
+            cv2.circle(overlay_bgra, center, rad, (255, 220, 0, 235), 2, lineType=cv2.LINE_AA)
 
-        # Hemorrhages: Deep Crimson Red
+        # Hemorrhages: Crisp Crimson Red contour outlines with light interior tint
         for c in valid_he:
-            cv2.drawContours(overlay_bgra, [c], -1, (30, 20, 235, 200), -1)
-            cv2.drawContours(overlay_bgra, [c], -1, (40, 30, 255, 255), 1)
+            cv2.drawContours(overlay_bgra, [c], -1, (60, 50, 255, 65), -1)
+            cv2.drawContours(overlay_bgra, [c], -1, (60, 60, 255, 245), 2, lineType=cv2.LINE_AA)
 
-        # Hard Exudates: Yellow
+        # Hard Exudates: Clean Amber-Gold contour outlines
         for c in hard_exudates:
-            cv2.drawContours(overlay_bgra, [c], -1, (0, 230, 255, 210), -1)
+            (x, y), r = cv2.minEnclosingCircle(c)
+            center = (int(x), int(y))
+            rad = max(4, int(r) + 1)
+            cv2.circle(overlay_bgra, center, rad, (0, 225, 255, 235), 2, lineType=cv2.LINE_AA)
 
-        # Soft Exudates: White-Amber / Soft Yellow
+        # Soft Exudates: Clean Sky-White contour outlines
         for c in soft_exudates:
-            cv2.drawContours(overlay_bgra, [c], -1, (180, 240, 255, 180), -1)
+            cv2.drawContours(overlay_bgra, [c], -1, (200, 245, 255, 220), 2, lineType=cv2.LINE_AA)
 
         combined_mask = np.zeros((h, w), dtype=np.uint8)
         if valid_ma:
-            cv2.drawContours(combined_mask, valid_ma, -1, 255, -1)
+            cv2.drawContours(combined_mask, valid_ma, -1, 180, -1)
         if valid_he:
             cv2.drawContours(combined_mask, valid_he, -1, 255, -1)
         if hard_exudates:
-            cv2.drawContours(combined_mask, hard_exudates, -1, 255, -1)
+            cv2.drawContours(combined_mask, hard_exudates, -1, 220, -1)
         if soft_exudates:
-            cv2.drawContours(combined_mask, soft_exudates, -1, 255, -1)
+            cv2.drawContours(combined_mask, soft_exudates, -1, 200, -1)
 
         return summary, overlay_bgra, combined_mask

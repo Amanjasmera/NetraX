@@ -110,9 +110,13 @@ class RetinalInferencePipeline:
 
             res_dict = uncertainty_result.to_dict()
             conformal_res = self.conformal_predictor.predict(res_dict["class_probabilities"])
+            conf_pct = round(max(0.0, min(100.0, float(res_dict.get("confidence", 0.0)) * 100.0)), 1)
+            unc_pct = round(max(0.0, min(100.0, float(conformal_res.uncertainty_score) * 100.0)), 1)
             res_dict.update({
                 "prediction_set": conformal_res.prediction_set,
                 "uncertainty_score": conformal_res.uncertainty_score,
+                "confidence_pct": conf_pct,
+                "uncertainty_pct": unc_pct,
                 "normalized_entropy": conformal_res.uncertainty_score,
                 "needs_doctor_review": conformal_res.needs_doctor_review,
                 "requires_manual_doctor_review": bool(conformal_res.needs_doctor_review),
@@ -150,9 +154,13 @@ class RetinalInferencePipeline:
 
             res_dict = uncertainty_result.to_dict()
             conformal_res = self.conformal_predictor.predict(res_dict["class_probabilities"])
+            conf_pct = round(max(0.0, min(100.0, float(res_dict.get("confidence", 0.0)) * 100.0)), 1)
+            unc_pct = round(max(0.0, min(100.0, float(conformal_res.uncertainty_score) * 100.0)), 1)
             res_dict.update({
                 "prediction_set": conformal_res.prediction_set,
                 "uncertainty_score": conformal_res.uncertainty_score,
+                "confidence_pct": conf_pct,
+                "uncertainty_pct": unc_pct,
                 "normalized_entropy": conformal_res.uncertainty_score,
                 "needs_doctor_review": conformal_res.needs_doctor_review,
                 "requires_manual_doctor_review": bool(conformal_res.needs_doctor_review),

@@ -200,7 +200,8 @@ def test_deterministic_fallback_guidance_grade0_vs_grade2_and_ambiguous(monkeypa
     )
     assert g2["source"] == "template_fallback"
     assert "ophthalmologist" in g2["recommended_next_step"].lower()
-    assert "4 suspected microaneurysm" in g2["clinical_impression"]
+    assert "microaneurysms" in g2["clinical_impression"].lower()
+    assert "4 suspected" not in g2["clinical_impression"]
 
     # Grade 1 with ambiguous conformal set [1, 2] & needs_doctor_review=True -> ophthalmologist confirmation + mentions prediction set
     g_ambig = generate_clinical_summary(

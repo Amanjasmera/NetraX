@@ -101,13 +101,17 @@ class DoctorQueueScanItem(BaseModel):
     eye_side: str
     original_image_url: Optional[str] = None
     gradcam_image_url: Optional[str] = None
+    lesion_mask_url: Optional[str] = None
     image_quality_ok: bool = True
     quality_status: str = "PASS"
     quality_score: float = Field(1.0, ge=0.0, le=1.0)
     ai_icdr_grade: int = 0
     predicted_grade: Optional[int] = Field(None, ge=0, le=4)
     prediction_set: List[int] = Field(default_factory=list)
+    confidence: float = 0.0
+    confidence_pct: float = 0.0
     uncertainty_score: float = 0.0
+    uncertainty_pct: float = 0.0
     is_uncertain: bool = False
     needs_doctor_review: bool = False
     llm_clinical_summary: Optional[str] = None
@@ -144,13 +148,17 @@ class DoctorQueueItem(BaseModel):
     icdr_grade: int
     stage_label: str
     model_confidence: float
+    confidence: float = 0.0
+    confidence_pct: float = 0.0
     entropy: float
     epistemic_uncertainty: float
     aleatoric_uncertainty: float
+    uncertainty_pct: float = 0.0
     hard_exudates: int
     soft_exudates: int
     raw_image_url: Optional[str] = None
     heatmap_image_url: Optional[str] = None
+    lesion_mask_url: Optional[str] = None
     review_requested: bool = False
     review_status: str = "NOT_REQUESTED"
     doctor_suggestion: Optional[str] = None

@@ -106,6 +106,24 @@ def get_doctor_portal_stats(
     )
 
 
+def _to_confidence_pct(val: Optional[float]) -> float:
+    if val is None:
+        return 0.0
+    v = float(val)
+    if v <= 0.0:
+        return 0.0
+    pct = v * 100.0 if v <= 1.0 else v
+    return round(min(max(pct, 0.0), 100.0), 1)
+
+
+def _to_uncertainty_pct(val: Optional[float]) -> float:
+    if val is None:
+        return 0.0
+    v = float(val)
+    pct = v * 100.0 if v <= 1.0 else v
+    return round(min(max(pct, 0.0), 100.0), 1)
+
+
 @router.get("/queue", response_model=List[DoctorQueueItem], summary="Doctor Review Queue")
 def get_doctor_review_queue(
     status_filter: Optional[str] = Query(None, alias="status", description="Filter: PENDING_REVIEW, HIGH_RISK, REVIEWED, ALL"),
@@ -198,9 +216,18 @@ def get_doctor_review_queue(
         grade_val = s.icdr_grade if s.icdr_grade is not None else (s.predicted_grade if s.predicted_grade is not None else 0)
         stage_str = s.stage_label or s.grade_name or "No DR"
         conf_val = s.model_confidence if s.model_confidence is not None else (s.confidence or 0.0)
+        conf_pct_val = _to_confidence_pct(conf_val)
+        uncert_score_val = float(scan.uncertainty_score) if (scan and scan.uncertainty_score is not None) else float(s.uncertainty_score or 0.0)
+        uncert_pct_val = _to_uncertainty_pct(uncert_score_val)
 
         raw_url = s.raw_image_url or _normalize_file_url(s.raw_image_path)
         heatmap_url = s.heatmap_image_url or (_normalize_file_url(scan.gradcam_image_path) if scan else None)
+        primary_lesion_obj = s.lesion
+        lesion_mask_url = (
+            (primary_lesion_obj.mask_url or _normalize_file_url(primary_lesion_obj.mask_path))
+            if primary_lesion_obj
+            else None
+        )
 
         doc_name = None
         if s.reviewed_by_doctor:
@@ -228,19 +255,35 @@ def get_doctor_review_queue(
         sibling_scans: List[DoctorQueueScanItem] = []
         if visit and visit.retinal_scans:
             for sc in sorted(visit.retinal_scans, key=lambda x: (0 if x.eye_side == "OD" else 1, x.id)):
+                sc_screening = sc.screening
+                sc_conf_raw = (
+                    (sc_screening.model_confidence if sc_screening.model_confidence is not None else sc_screening.confidence)
+                    if sc_screening
+                    else (conf_val if scan and sc.id == scan.id else 0.0)
+                ) or 0.0
+                sc_lesion = sc_screening.lesion if sc_screening else (primary_lesion_obj if scan and sc.id == scan.id else None)
+                sc_mask_url = (
+                    (sc_lesion.mask_url or _normalize_file_url(sc_lesion.mask_path))
+                    if sc_lesion
+                    else None
+                )
                 sibling_scans.append(DoctorQueueScanItem(
                     scan_id=sc.id,
                     visit_id=sc.visit_id,
                     eye_side=sc.eye_side,
                     original_image_url=_normalize_file_url(sc.original_image_path),
                     gradcam_image_url=_normalize_file_url(sc.gradcam_image_path),
+                    lesion_mask_url=sc_mask_url,
                     image_quality_ok=bool(sc.image_quality_ok),
                     quality_status=sc.quality_status or ("PASS" if sc.image_quality_ok else "RETAKE_BLUR"),
                     quality_score=float(sc.quality_score) if sc.quality_score is not None else (1.0 if sc.image_quality_ok else 0.0),
                     ai_icdr_grade=sc.ai_icdr_grade,
                     predicted_grade=sc.predicted_grade if sc.predicted_grade is not None else (sc.ai_icdr_grade if sc.image_quality_ok else None),
                     prediction_set=list(sc.prediction_set) if sc.prediction_set is not None else ([sc.ai_icdr_grade] if sc.image_quality_ok else []),
+                    confidence=float(sc_conf_raw),
+                    confidence_pct=_to_confidence_pct(sc_conf_raw),
                     uncertainty_score=sc.uncertainty_score,
+                    uncertainty_pct=_to_uncertainty_pct(sc.uncertainty_score),
                     is_uncertain=bool(sc.is_uncertain),
                     needs_doctor_review=bool(sc.needs_doctor_review) if sc.needs_doctor_review is not None else bool(sc.is_uncertain),
                     llm_clinical_summary=sc.llm_clinical_summary,
@@ -297,13 +340,17 @@ def get_doctor_review_queue(
             icdr_grade=grade_val,
             stage_label=stage_str,
             model_confidence=conf_val,
+            confidence=conf_val,
+            confidence_pct=conf_pct_val,
             entropy=s.entropy or 0.0,
             epistemic_uncertainty=s.epistemic_uncertainty or 0.0,
             aleatoric_uncertainty=s.aleatoric_uncertainty or 0.0,
+            uncertainty_pct=uncert_pct_val,
             hard_exudates=s.hard_exudates or 0,
             soft_exudates=s.soft_exudates or 0,
             raw_image_url=raw_url,
             heatmap_image_url=heatmap_url,
+            lesion_mask_url=lesion_mask_url,
             review_requested=bool(s.review_requested),
             review_status=effective_review_status,
             doctor_suggestion=(scan.doctor_notes if scan and scan.doctor_notes else None) or s.doctor_suggestion or (doctor.clinical_notes if doctor else None),

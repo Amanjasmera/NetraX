@@ -71,16 +71,22 @@ def _format_lesion_phrase(lesion_summary: Optional[Dict[str, Any]]) -> str:
     sx = int(lesion_summary.get("soft_exudates", lesion_summary.get("soft_exudate_count", 0)) or 0)
     parts: List[str] = []
     if ma > 0:
-        parts.append(f"{ma} suspected microaneurysm(s)")
+        parts.append("microaneurysms")
     if he > 0:
-        parts.append(f"{he} suspected hemorrhage(s)")
+        parts.append("retinal hemorrhages")
     if hx > 0:
-        parts.append(f"{hx} suspected hard exudate(s)")
+        parts.append("hard exudates")
     if sx > 0:
-        parts.append(f"{sx} suspected soft exudate(s)")
+        parts.append("soft exudates / cotton-wool spots")
     if not parts:
-        return "Automated lesion scan noted zero focal lesion candidates."
-    return "Morphological lesion detector noted: " + ", ".join(parts) + "."
+        return "No focal microaneurysms, retinal hemorrhages, or exudates detected on automated scan."
+    if len(parts) == 1:
+        joined = parts[0]
+    elif len(parts) == 2:
+        joined = f"{parts[0]} and {parts[1]}"
+    else:
+        joined = ", ".join(parts[:-1]) + f", and {parts[-1]}"
+    return f"Detected {joined} requiring clinical evaluation."
 
 
 def build_template_clinical_summary(
@@ -178,7 +184,7 @@ def build_template_clinical_summary(
         )
     else:
         recommended_next_step = (
-            "Arrange an immediate ophthalmologist / vitreoretinal specialist referral within 48 to 72 hours for urgent evaluation."
+            "Urgent vitreoretinal evaluation / OCT / Anti-VEGF or Laser within 48 to 72 hours."
         )
 
     return {
@@ -243,14 +249,15 @@ def _build_structured_user_prompt(
     }
     if lesion_summary is not None:
         vision_payload["lesion_summary"] = {
-            "microaneurysms": int(lesion_summary.get("microaneurysms", lesion_summary.get("microaneurysm_count", 0)) or 0),
-            "hemorrhages": int(lesion_summary.get("hemorrhages", lesion_summary.get("hemorrhage_count", 0)) or 0),
-            "hard_exudates": int(lesion_summary.get("hard_exudates", lesion_summary.get("hard_exudate_count", 0)) or 0),
-            "soft_exudates": int(lesion_summary.get("soft_exudates", lesion_summary.get("soft_exudate_count", 0)) or 0),
+            "microaneurysms_detected": bool(int(lesion_summary.get("microaneurysms", lesion_summary.get("microaneurysm_count", 0)) or 0) > 0),
+            "hemorrhages_detected": bool(int(lesion_summary.get("hemorrhages", lesion_summary.get("hemorrhage_count", 0)) or 0) > 0),
+            "hard_exudates_detected": bool(int(lesion_summary.get("hard_exudates", lesion_summary.get("hard_exudate_count", 0)) or 0) > 0),
+            "soft_exudates_detected": bool(int(lesion_summary.get("soft_exudates", lesion_summary.get("soft_exudate_count", 0)) or 0) > 0),
         }
 
     return (
-        "Generate the grounded 3-key JSON clinical summary strictly from these vision outputs:\n"
+        "Generate the grounded 3-key JSON clinical summary strictly from these vision outputs "
+        "(refer to lesion findings qualitatively without repeating raw pixel/candidate counts):\n"
         + json.dumps(vision_payload, indent=2)
     )
 

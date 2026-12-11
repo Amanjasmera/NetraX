@@ -29,7 +29,7 @@ from app.ml.quality_gate import evaluate_quality_gate_detailed
 from app.core.preprocessor import RetinalPreprocessor
 from app.core.classifier import DiabeticRetinopathyClassifier, ModelStatus
 from app.services.inference import RetinalInferencePipeline
-from app.core.gradcam import generate_gradcam_visuals
+from app.core.gradcam import generate_gradcam_visuals, align_crop_map_to_frame
 from app.core.lesion_detector import MicrovasculatureLesionDetector
 from app.core.triage import get_triage_info, get_iqa_rejection_triage
 from app.core.report_generator import PDFReportGenerator
@@ -385,13 +385,19 @@ class ScreeningService:
 
             # Lesion Segmentation: Detect Suspected Lesion Candidates
             lesion_data, overlay_bgra, combined_mask = MicrovasculatureLesionDetector.detect_lesions(display_bgr)
-            cv2.imwrite(str(mask_path), overlay_bgra)
-            del overlay_bgra, combined_mask
+            native_hw = (raw_rgb_for_overlay.shape[0], raw_rgb_for_overlay.shape[1])
+            full_overlay_bgra = align_crop_map_to_frame(overlay_bgra, native_hw, crop_bounds=crop_bounds)
+            full_lesion_mask = align_crop_map_to_frame(combined_mask, native_hw, crop_bounds=crop_bounds)
+            cv2.imwrite(str(mask_path), full_overlay_bgra)
+            del overlay_bgra, combined_mask, full_overlay_bgra
 
             # Deep Learning Classification with Bayesian MC Dropout Uncertainty Estimation
             prediction_result = self.inference_pipeline.run_inference(model_rgb_160, suspected_lesions=lesion_data)
             grade = prediction_result["predicted_grade"]
 
+            heatmap_rgb = None
+            overlay_rgb = None
+            overlay_bgr = None
             # Grad-CAM Explainability aligned natively to the cropped retinal aperture over crisp raw fundus
             if self.classifier.model is not None and prediction_result["is_verified_checkpoint"]:
                 heatmap_rgb, overlay_rgb = generate_gradcam_visuals(
@@ -401,6 +407,7 @@ class ScreeningService:
                     class_idx=grade,
                     overlay_base_rgb=raw_rgb_for_overlay,
                     crop_bounds=crop_bounds,
+                    lesion_map=full_lesion_mask,
                 )
                 overlay_bgr = cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR)
                 cv2.imwrite(str(gradcam_path), overlay_bgr)
@@ -408,7 +415,7 @@ class ScreeningService:
                 # Fallback overlay
                 cv2.imwrite(str(gradcam_path), cv2.cvtColor(raw_rgb_for_overlay, cv2.COLOR_RGB2BGR))
 
-            del display_bgr, model_rgb_160, raw_rgb_for_overlay, heatmap_rgb, overlay_rgb, overlay_bgr
+            del display_bgr, model_rgb_160, raw_rgb_for_overlay, full_lesion_mask, heatmap_rgb, overlay_rgb, overlay_bgr
 
         # Clinical Triage Matrix
         triage = get_triage_info(grade)
@@ -695,9 +702,36 @@ class ScreeningService:
                 "predicted_grade": pred.predicted_grade if pred else (screening.predicted_grade if screening.predicted_grade is not None else 0),
                 "grade_name": pred.grade_name if pred else (screening.grade_name or "N/A"),
                 "confidence": pred.confidence if pred else (screening.confidence or 0.0),
+                "confidence_pct": round(
+                    min(
+                        max(
+                            (float(pred.confidence if pred else (screening.confidence or 0.0)) * 100.0)
+                            if float(pred.confidence if pred else (screening.confidence or 0.0)) <= 1.0
+                            else float(pred.confidence if pred else (screening.confidence or 0.0)),
+                            0.0,
+                        ),
+                        100.0,
+                    ),
+                    1,
+                ),
                 "class_probabilities": pred.class_probabilities if pred else {},
                 "entropy": pred.entropy if pred else 0.0,
                 "uncertainty_score": round(pred.uncertainty_score, 4) if pred and hasattr(pred, "uncertainty_score") and pred.uncertainty_score is not None else (round(pred.entropy, 4) if pred else 0.0),
+                "uncertainty_pct": round(
+                    min(
+                        max(
+                            float(
+                                pred.uncertainty_score
+                                if pred and hasattr(pred, "uncertainty_score") and pred.uncertainty_score is not None
+                                else (pred.entropy if pred else 0.0)
+                            )
+                            * 100.0,
+                            0.0,
+                        ),
+                        100.0,
+                    ),
+                    1,
+                ),
                 "prediction_set": (
                     list(scan.prediction_set)
                     if scan and scan.prediction_set is not None
@@ -743,7 +777,30 @@ class ScreeningService:
             } if doctor else None,
             "referral_urgency": screening.referral_urgency,
             "status": screening.status,
+            "confidence_pct": round(
+                min(
+                    max(
+                        (float(pred.confidence if pred else (screening.confidence or 0.0)) * 100.0)
+                        if float(pred.confidence if pred else (screening.confidence or 0.0)) <= 1.0
+                        else float(pred.confidence if pred else (screening.confidence or 0.0)),
+                        0.0,
+                    ),
+                    100.0,
+                ),
+                1,
+            ),
             "uncertainty_score": round(screening.uncertainty_score, 4) if hasattr(screening, "uncertainty_score") and screening.uncertainty_score is not None else 0.0,
+            "uncertainty_pct": round(
+                min(
+                    max(
+                        float(screening.uncertainty_score if hasattr(screening, "uncertainty_score") and screening.uncertainty_score is not None else 0.0)
+                        * 100.0,
+                        0.0,
+                    ),
+                    100.0,
+                ),
+                1,
+            ),
             "requires_manual_doctor_review": bool(screening.requires_manual_doctor_review) if hasattr(screening, "requires_manual_doctor_review") else False,
             "created_at": screening.created_at.isoformat(),
             "report_pdf_url": f"/api/v1/screenings/{record_uuid}/report.pdf",

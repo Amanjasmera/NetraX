@@ -223,6 +223,90 @@ def _build_retinal_mask(base_rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return fg_raw if np.any(fg_raw) else np.ones((h, w), dtype=bool), fg_raw
 
 
+def align_crop_map_to_frame(
+    crop_map: np.ndarray,
+    target_shape_hw: Tuple[int, int],
+    crop_bounds: Optional[Tuple[int, int, int, int]] = None,
+) -> np.ndarray:
+    """
+    Projects a cropped/resized 2D or HxWxC overlay/lesion map back onto the native
+    (H, W) camera frame using crop_bounds=(y0, y1, x0, x1) for 1:1 pixel alignment.
+    """
+    target_h, target_w = int(target_shape_hw[0]), int(target_shape_hw[1])
+    if crop_bounds is None:
+        return cv2.resize(crop_map, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+    y0, y1, x0, x1 = crop_bounds
+    sy0 = max(0, min(target_h - 1, int(y0)))
+    sy1 = max(sy0 + 1, min(target_h, int(y1)))
+    sx0 = max(0, min(target_w - 1, int(x0)))
+    sx1 = max(sx0 + 1, min(target_w, int(x1)))
+
+    if crop_map.ndim == 3:
+        canvas = np.zeros((target_h, target_w, crop_map.shape[2]), dtype=crop_map.dtype)
+    else:
+        canvas = np.zeros((target_h, target_w), dtype=crop_map.dtype)
+
+    resized_crop = cv2.resize(crop_map, (sx1 - sx0, sy1 - sy0), interpolation=cv2.INTER_LINEAR)
+    canvas[sy0:sy1, sx0:sx1] = resized_crop
+    return canvas
+
+
+def _suppress_optic_disc_glare(
+    cam_grad: np.ndarray,
+    base_rgb: np.ndarray,
+    retinal_mask: np.ndarray,
+    lesion_density: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Detects the physiological bright optic nerve head inside retinal_mask and attenuates
+    normal optic-disc brightness glare in Grad-CAM unless significant lesion density
+    surrounds the disc (e.g., peripapillary neovascularization or hemorrhages).
+    """
+    if not retinal_mask.any():
+        return cam_grad
+
+    h, w = base_rgb.shape[:2]
+    gray = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    # Use a disc-scale Gaussian window so small bright exudates do not trigger disc detection
+    disc_k = max(15, (min(h, w) // 14) | 1)
+    closed = cv2.morphologyEx(
+        gray,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(9, (min(h, w) // 36) | 1),) * 2),
+    )
+    smooth_lum = cv2.GaussianBlur(closed, (disc_k, disc_k), 0)
+
+    fg_vals = gray[retinal_mask]
+    median_lum = float(np.median(fg_vals))
+    masked_smooth = np.where(retinal_mask, smooth_lum, 0.0)
+    _, max_smooth, _, max_loc = cv2.minMaxLoc(masked_smooth)
+
+    # Require genuinely bright circular optic disc contrast relative to retinal background
+    if max_smooth < max(median_lum + 28.0, 125.0):
+        return cam_grad
+
+    disc_cx, disc_cy = int(max_loc[0]), int(max_loc[1])
+    disc_r = max(12, int(round(0.085 * min(h, w))))
+    yy, xx = np.ogrid[:h, :w]
+    dist_sq = (xx - disc_cx).astype(np.float32) ** 2 + (yy - disc_cy).astype(np.float32) ** 2
+
+    if lesion_density is not None:
+        peripapillary = (dist_sq >= (0.35 * disc_r) ** 2) & (dist_sq <= (1.65 * disc_r) ** 2) & retinal_mask
+        core_disc = (dist_sq <= (disc_r ** 2)) & retinal_mask
+        if peripapillary.any():
+            peri_lesion_ratio = float(np.mean(lesion_density[peripapillary] >= 0.35))
+            core_peak = float(np.percentile(lesion_density[core_disc], 95)) if core_disc.any() else 0.0
+            if peri_lesion_ratio >= 0.04 or core_peak >= 0.55:
+                # Preserve pathological attention around/over the optic disc
+                return cam_grad
+
+    # Smooth spatial attenuation of physiological glare inside optic disc radius
+    attenuation = 1.0 - 0.88 * np.exp(-dist_sq / (2.0 * (0.78 * disc_r) ** 2))
+    attenuation = np.where(dist_sq <= (1.5 * disc_r) ** 2, attenuation, 1.0).astype(np.float32)
+    return (cam_grad * attenuation).astype(np.float32)
+
+
 def generate_gradcam_visuals(
     model: torch.nn.Module,
     image_rgb_160: np.ndarray,
@@ -230,13 +314,14 @@ def generate_gradcam_visuals(
     class_idx: Optional[int] = None,
     overlay_base_rgb: Optional[np.ndarray] = None,
     crop_bounds: Optional[Tuple[int, int, int, int]] = None,
+    lesion_map: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Executes Grad-CAM and returns:
+    Executes multi-scale, lesion-guided Grad-CAM and returns:
       1. heatmap_rgb: 3-channel focal lesion heatmap resized to target_dim
-         (black outside circular retina and below 0.35 activation threshold)
+         (black outside circular retina and below 0.30 activation threshold)
       2. overlay_rgb: crisp native/base fundus with smooth focal hotspot blend
-         (alpha = 0.55 * activation where activation >= 0.35; corners kept pure black)
+         (optic-disc glare suppressed; 0.60 Grad-CAM + 0.40 morphological lesion fusion)
     """
     img_in = image_rgb_160
     is_vit = hasattr(model, "backbone") and hasattr(model.backbone, "patch_embed")
@@ -285,38 +370,63 @@ def generate_gradcam_visuals(
     retinal_mask, fg_raw = _build_retinal_mask(base_rgb)
     cam_canvas[~retinal_mask] = 0.0
 
-    # 4. Percentile contrast normalization (p5 to p99) inside retinal disc
+    # 4. Percentile contrast normalization (p5 to p99) inside retinal disc -> cam_grad [0, 1]
     fg_vals = cam_canvas[retinal_mask]
     if fg_vals.size > 0:
         p5 = float(np.percentile(fg_vals, 5))
         p99 = float(np.percentile(fg_vals, 99))
         if (p99 - p5) > 1e-6:
-            cam_norm = np.clip((cam_canvas - p5) / (p99 - p5 + 1e-8), 0.0, 1.0)
+            cam_grad = np.clip((cam_canvas - p5) / (p99 - p5 + 1e-8), 0.0, 1.0)
         else:
-            cam_norm = np.clip(cam_canvas, 0.0, 1.0)
+            cam_grad = np.clip(cam_canvas, 0.0, 1.0)
     else:
-        cam_norm = np.clip(cam_canvas, 0.0, 1.0)
-    cam_norm[~retinal_mask] = 0.0
+        cam_grad = np.clip(cam_canvas, 0.0, 1.0)
+    cam_grad[~retinal_mask] = 0.0
 
-    # 5. Smooth Gaussian blur (15, 15) + re-mask + suppress background noise (< 0.35 -> 0.0)
-    cam_smooth = cv2.GaussianBlur(cam_norm.astype(np.float32), (15, 15), 0)
-    cam_smooth[~retinal_mask] = 0.0
-    max_act = float(cam_smooth.max())
+    # 5. Prepare fine-grained morphological lesion density map (if supplied) & suppress disc glare
+    lesion_density: Optional[np.ndarray] = None
+    if lesion_map is not None:
+        l_arr = lesion_map.astype(np.float32)
+        if l_arr.max() > 1.0:
+            l_arr = l_arr / 255.0
+        if l_arr.shape[0] != target_h or l_arr.shape[1] != target_w:
+            l_arr = cv2.resize(l_arr, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        l_blur = cv2.GaussianBlur(l_arr, (9, 9), 0)
+        lesion_density = np.clip(np.maximum(l_arr, l_blur * 1.15), 0.0, 1.0)
+        lesion_density[~retinal_mask] = 0.0
+
+    if overlay_base_rgb is not None:
+        cam_grad = _suppress_optic_disc_glare(cam_grad, base_rgb, retinal_mask, lesion_density=lesion_density)
+
+    # 6. Multi-scale lesion-guided fusion (0.60 Grad-CAM + 0.40 morphological lesion map)
+    if lesion_density is not None:
+        fused = (0.60 * cam_grad + 0.40 * lesion_density).astype(np.float32)
+    else:
+        fused = cam_grad.astype(np.float32)
+    fused[~retinal_mask] = 0.0
+
+    # 7. Local contrast enhancement + smooth Gaussian blur (11, 11) + suppress noise (< 0.30 -> 0.0)
+    cam_smooth = cv2.GaussianBlur(fused, (11, 11), 0)
+    broad_bg = cv2.GaussianBlur(cam_smooth, (31, 31), 0)
+    cam_enhanced = np.clip(cam_smooth + 0.35 * np.maximum(cam_smooth - broad_bg, 0.0), 0.0, 1.0)
+    cam_enhanced[~retinal_mask] = 0.0
+    max_act = float(cam_enhanced.max())
     if max_act > 1e-6:
-        cam_smooth = np.clip(cam_smooth / max_act, 0.0, 1.0)
+        denom = max(max_act, 0.35) if lesion_density is not None else max_act
+        cam_enhanced = np.clip(cam_enhanced / denom, 0.0, 1.0)
 
-    activation = np.where((cam_smooth >= 0.35) & retinal_mask, cam_smooth, 0.0).astype(np.float32)
+    activation = np.where((cam_enhanced >= 0.30) & retinal_mask, cam_enhanced, 0.0).astype(np.float32)
 
-    # 6. High-contrast colormap ONLY where activation >= 0.35; black outside
+    # 8. High-contrast COLORMAP_TURBO ONLY where activation >= 0.30; pure black outside
     cmap = getattr(cv2, "COLORMAP_TURBO", cv2.COLORMAP_JET)
-    hot_mask = (activation >= 0.35) & retinal_mask
+    hot_mask = (activation >= 0.30) & retinal_mask
     cam_u8 = np.uint8(255 * np.clip(activation, 0.0, 1.0))
     heatmap_bgr = cv2.applyColorMap(cam_u8, cmap)
     heatmap_rgb = cv2.cvtColor(heatmap_bgr, cv2.COLOR_BGR2RGB)
     heatmap_rgb[~hot_mask] = 0
 
-    # 7. Crisp focal overlay: alpha = 0.55 * activation only over hotspots; pure black corners
-    alpha_3d = np.where(hot_mask, 0.55 * activation, 0.0)[..., np.newaxis].astype(np.float32)
+    # 9. Smooth focal hotspot blend preserving healthy retina & retinal vessels
+    alpha_3d = np.where(hot_mask, 0.60 * activation, 0.0)[..., np.newaxis].astype(np.float32)
     base_clean = base_rgb.astype(np.float32)
     if np.mean(fg_raw) < 0.95:
         base_clean[~fg_raw] = 0.0
@@ -325,7 +435,7 @@ def generate_gradcam_visuals(
     if np.mean(fg_raw) < 0.95:
         overlay_rgb[~fg_raw] = 0
 
-    del cam_raw, cam_canvas, cam_norm, cam_smooth, activation, cam_u8, heatmap_bgr, base_rgb, base_clean, overlay_f, alpha_3d
+    del cam_raw, cam_canvas, cam_grad, fused, cam_smooth, broad_bg, cam_enhanced, activation, cam_u8, heatmap_bgr, base_rgb, base_clean, overlay_f, alpha_3d
     return heatmap_rgb, overlay_rgb
 
 
