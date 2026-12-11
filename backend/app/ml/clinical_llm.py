@@ -19,7 +19,7 @@ STRICT SEPARATION OF CONCERNS & GROUNDING RULES:
 2. Do NOT invent, extrapolate, or mention any unseen lesions, hemorrhages, exudates, or clinical findings not explicitly present in `lesion_summary`.
 3. Keep explanations concise, objective, and non-alarmist.
 4. Output ONLY a valid JSON object with exactly three non-empty string keys:
-   - "clinical_impression": summary for the doctor referencing the eye side, ICDR grade, uncertainty score, reported lesions (if any), and the conformal prediction_set whenever len(prediction_set) > 1.
+   - "clinical_impression": plain-English summary for the doctor referencing eye side, ICDR grade, certainty (either high single-grade certainty when prediction_set has length 1, or borderline across prediction_set when length > 1), and reported lesions (if any). Avoid mathematical entropy jargon.
    - "patient_explanation": simple, reassuring, non-alarmist explanation for the patient.
    - "recommended_next_step": routine annual/repeat screening ONLY for confident Grade 0 or Grade 1 when needs_doctor_review is false; ophthalmologist referral / clinical review whenever predicted_grade >= 2 or needs_doctor_review is true."""
 
@@ -104,29 +104,23 @@ def build_template_clinical_summary(
     grade_desc = ICDR_CLINICAL_NAMES[grade]
     lesion_phrase = _format_lesion_phrase(lesion_summary)
 
-    # 1. Clinical Impression (Doctor-facing)
+    # 1. Clinical Impression (Doctor-facing, single consistent plain-English certainty statement)
     if len(pred_set) > 1:
         set_labels = ", ".join(f"Grade {g}" for g in pred_set)
-        conformal_note = (
-            f"Conformal prediction set [{', '.join(str(g) for g in pred_set)}] ({set_labels}) "
-            f"indicates borderline staging ambiguity across those grades."
-        )
+        set_brackets = f"[{', '.join(str(g) for g in pred_set)}]"
+        impression_parts = [
+            f"{eye_full}: Borderline features between {set_labels} {set_brackets} "
+            f"(AI suggested ICDR Grade {grade} — {grade_desc}); clinician verification recommended.",
+        ]
     else:
-        conformal_note = f"Conformal prediction set [{pred_set[0]}] is a singleton high-certainty assignment."
+        impression_parts = [
+            f"{eye_full}: AI screens as ICDR Grade {grade} ({grade_desc}) with high single-grade certainty.",
+        ]
+        if needs_doctor_review:
+            impression_parts.append("Flagged for specialist clinical verification.")
 
-    review_note = (
-        "Flagged for clinician verification."
-        if needs_doctor_review
-        else "Confidence and uncertainty remain within autonomous screening bounds."
-    )
-    impression_parts = [
-        f"{eye_full} automated vision screening indicates ICDR Grade {grade} ({grade_desc}) "
-        f"with normalized Shannon entropy uncertainty {u_score:.3f}.",
-        conformal_note,
-    ]
     if lesion_phrase:
         impression_parts.append(lesion_phrase)
-    impression_parts.append(review_note)
     clinical_impression = " ".join(impression_parts)
 
     # 2. Patient Explanation (Simple, non-alarmist language)
@@ -171,7 +165,7 @@ def build_template_clinical_summary(
         )
     elif grade < 2 and needs_doctor_review:
         recommended_next_step = (
-            "Refer to a reviewing ophthalmologist for clinical confirmation due to elevated uncertainty or borderline conformal prediction set "
+            "Refer to a reviewing ophthalmologist for clinical confirmation due to borderline features across Grades "
             f"[{', '.join(str(g) for g in pred_set)}]."
         )
     elif grade == 2:

@@ -191,20 +191,52 @@ class RealGradCAM:
             pass
 
 
+def _build_retinal_mask(base_rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Detects the circular retinal disc (gray > 12, eroded slightly inward) so dark
+    aperture corners stay 100% pure black and border edges cannot introduce false activation.
+    Returns (eroded_retinal_mask, raw_foreground_mask).
+    """
+    h, w = base_rgb.shape[:2]
+    gray = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY)
+    fg_raw = gray > 12
+    fg_fraction = float(np.mean(fg_raw))
+
+    if fg_fraction < 0.95 and np.any(fg_raw):
+        k = max(3, int(round(min(w, h) * 0.03)))
+        if k % 2 == 0:
+            k += 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        eroded = cv2.erode(fg_raw.astype(np.uint8), kernel, iterations=1) > 0
+        if np.any(eroded):
+            return eroded, fg_raw
+        return fg_raw, fg_raw
+
+    # Fallback inscribed aperture mask for tight rectangular crops / Ben Graham padded inputs
+    yy, xx = np.ogrid[:h, :w]
+    cx, cy = w / 2.0, h / 2.0
+    radius = min(w, h) * 0.44
+    circle_mask = ((xx - cx) ** 2 + (yy - cy) ** 2) <= (radius ** 2)
+    combined = circle_mask & fg_raw
+    if np.any(combined):
+        return combined, fg_raw
+    return fg_raw if np.any(fg_raw) else np.ones((h, w), dtype=bool), fg_raw
+
+
 def generate_gradcam_visuals(
     model: torch.nn.Module,
     image_rgb_160: np.ndarray,
     target_dim: Tuple[int, int] = (512, 512),
-    class_idx: Optional[int] = None
+    class_idx: Optional[int] = None,
+    overlay_base_rgb: Optional[np.ndarray] = None,
+    crop_bounds: Optional[Tuple[int, int, int, int]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Executes Grad-CAM and returns:
-      1. heatmap_rgb: 3-channel colorized JET heatmap resized to target_dim
-         (blue=low activation, red=high activation indicating pathological regions)
-      2. overlay_rgb: 55/45% alpha-blended overlay on original preprocessed retina
-
-    Applies Gaussian smoothing to the raw CAM for clinical-quality visualization.
-    Uses three-tier fallback: Grad-CAM → AbsGrad-CAM → EigenCAM.
+      1. heatmap_rgb: 3-channel focal lesion heatmap resized to target_dim
+         (black outside circular retina and below 0.35 activation threshold)
+      2. overlay_rgb: crisp native/base fundus with smooth focal hotspot blend
+         (alpha = 0.55 * activation where activation >= 0.35; corners kept pure black)
     """
     img_in = image_rgb_160
     is_vit = hasattr(model, "backbone") and hasattr(model.backbone, "patch_embed")
@@ -230,25 +262,70 @@ def generate_gradcam_visuals(
         explainer.cleanup()
         del tensor, explainer, img_norm
 
-    # 3. Gaussian smoothing for clinical-quality spatial coherence
-    cam_smooth = cv2.GaussianBlur(cam_raw, (0, 0), sigmaX=1.5)
-    cam_smooth = np.clip(cam_smooth, 0, 1)
+    target_w, target_h = int(target_dim[0]), int(target_dim[1])
+    base_source = overlay_base_rgb if overlay_base_rgb is not None else image_rgb_160
+    base_rgb = cv2.resize(base_source, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
 
-    # 4. Resize CAM to high-resolution target_dim
-    cam_resized = cv2.resize(cam_smooth, target_dim, interpolation=cv2.INTER_CUBIC)
-    cam_u8 = np.uint8(255 * np.clip(cam_resized, 0, 1))
+    # Map CAM into full image coordinates cleanly when native crop_bounds are provided
+    if overlay_base_rgb is not None and crop_bounds is not None:
+        orig_h, orig_w = overlay_base_rgb.shape[:2]
+        y0, y1, x0, x1 = crop_bounds
+        sy0 = max(0, min(target_h - 1, int(round(y0 * target_h / max(1, orig_h)))))
+        sy1 = max(sy0 + 1, min(target_h, int(round(y1 * target_h / max(1, orig_h)))))
+        sx0 = max(0, min(target_w - 1, int(round(x0 * target_w / max(1, orig_w)))))
+        sx1 = max(sx0 + 1, min(target_w, int(round(x1 * target_w / max(1, orig_w)))))
+        cam_crop = cv2.resize(cam_raw.astype(np.float32), (sx1 - sx0, sy1 - sy0), interpolation=cv2.INTER_CUBIC)
+        cam_canvas = np.zeros((target_h, target_w), dtype=np.float32)
+        cam_canvas[sy0:sy1, sx0:sx1] = cam_crop
+        del cam_crop
+    else:
+        cam_canvas = cv2.resize(cam_raw.astype(np.float32), (target_w, target_h), interpolation=cv2.INTER_CUBIC)
 
-    # 5. Apply JET colormap: blue=low activation, red=high activation (pathological regions)
-    heatmap_bgr = cv2.applyColorMap(cam_u8, cv2.COLORMAP_JET)
+    # 3. Strict circular fundus masking (gray > 12, eroded inward)
+    retinal_mask, fg_raw = _build_retinal_mask(base_rgb)
+    cam_canvas[~retinal_mask] = 0.0
+
+    # 4. Percentile contrast normalization (p5 to p99) inside retinal disc
+    fg_vals = cam_canvas[retinal_mask]
+    if fg_vals.size > 0:
+        p5 = float(np.percentile(fg_vals, 5))
+        p99 = float(np.percentile(fg_vals, 99))
+        if (p99 - p5) > 1e-6:
+            cam_norm = np.clip((cam_canvas - p5) / (p99 - p5 + 1e-8), 0.0, 1.0)
+        else:
+            cam_norm = np.clip(cam_canvas, 0.0, 1.0)
+    else:
+        cam_norm = np.clip(cam_canvas, 0.0, 1.0)
+    cam_norm[~retinal_mask] = 0.0
+
+    # 5. Smooth Gaussian blur (15, 15) + re-mask + suppress background noise (< 0.35 -> 0.0)
+    cam_smooth = cv2.GaussianBlur(cam_norm.astype(np.float32), (15, 15), 0)
+    cam_smooth[~retinal_mask] = 0.0
+    max_act = float(cam_smooth.max())
+    if max_act > 1e-6:
+        cam_smooth = np.clip(cam_smooth / max_act, 0.0, 1.0)
+
+    activation = np.where((cam_smooth >= 0.35) & retinal_mask, cam_smooth, 0.0).astype(np.float32)
+
+    # 6. High-contrast colormap ONLY where activation >= 0.35; black outside
+    cmap = getattr(cv2, "COLORMAP_TURBO", cv2.COLORMAP_JET)
+    hot_mask = (activation >= 0.35) & retinal_mask
+    cam_u8 = np.uint8(255 * np.clip(activation, 0.0, 1.0))
+    heatmap_bgr = cv2.applyColorMap(cam_u8, cmap)
     heatmap_rgb = cv2.cvtColor(heatmap_bgr, cv2.COLOR_BGR2RGB)
+    heatmap_rgb[~hot_mask] = 0
 
-    # 6. High-resolution base image for overlay
-    base_rgb = cv2.resize(image_rgb_160, target_dim, interpolation=cv2.INTER_CUBIC)
+    # 7. Crisp focal overlay: alpha = 0.55 * activation only over hotspots; pure black corners
+    alpha_3d = np.where(hot_mask, 0.55 * activation, 0.0)[..., np.newaxis].astype(np.float32)
+    base_clean = base_rgb.astype(np.float32)
+    if np.mean(fg_raw) < 0.95:
+        base_clean[~fg_raw] = 0.0
+    overlay_f = base_clean * (1.0 - alpha_3d) + heatmap_rgb.astype(np.float32) * alpha_3d
+    overlay_rgb = np.clip(overlay_f, 0, 255).astype(np.uint8)
+    if np.mean(fg_raw) < 0.95:
+        overlay_rgb[~fg_raw] = 0
 
-    # 7. Weighted composite overlay: 55% fundus + 45% heatmap
-    overlay_rgb = cv2.addWeighted(base_rgb, 0.55, heatmap_rgb, 0.45, 0)
-
-    del cam_raw, cam_smooth, cam_resized, cam_u8, heatmap_bgr, base_rgb
+    del cam_raw, cam_canvas, cam_norm, cam_smooth, activation, cam_u8, heatmap_bgr, base_rgb, base_clean, overlay_f, alpha_3d
     return heatmap_rgb, overlay_rgb
 
 

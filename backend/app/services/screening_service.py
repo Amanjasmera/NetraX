@@ -371,6 +371,10 @@ class ScreeningService:
         overlay_bgr = None
 
         with _INFERENCE_LOCK:
+            crop_bounds = RetinalPreprocessor.get_retina_crop_bounds(img_bgr)
+            gradcam_target_dim = (int(img_bgr.shape[1]), int(img_bgr.shape[0]))
+            raw_rgb_for_overlay = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+
             # High-res display preprocessing (512x512)
             display_bgr = RetinalPreprocessor.process_for_display(img_bgr, target_size=(512, 512))
             cv2.imwrite(str(prep_path), display_bgr)
@@ -388,21 +392,23 @@ class ScreeningService:
             prediction_result = self.inference_pipeline.run_inference(model_rgb_160, suspected_lesions=lesion_data)
             grade = prediction_result["predicted_grade"]
 
-            # Grad-CAM Explainability on target layer
+            # Grad-CAM Explainability aligned natively to the cropped retinal aperture over crisp raw fundus
             if self.classifier.model is not None and prediction_result["is_verified_checkpoint"]:
                 heatmap_rgb, overlay_rgb = generate_gradcam_visuals(
                     self.classifier.model,
                     model_rgb_160,
-                    target_dim=(512, 512),
-                    class_idx=grade
+                    target_dim=gradcam_target_dim,
+                    class_idx=grade,
+                    overlay_base_rgb=raw_rgb_for_overlay,
+                    crop_bounds=crop_bounds,
                 )
                 overlay_bgr = cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR)
                 cv2.imwrite(str(gradcam_path), overlay_bgr)
             else:
                 # Fallback overlay
-                cv2.imwrite(str(gradcam_path), display_bgr)
+                cv2.imwrite(str(gradcam_path), cv2.cvtColor(raw_rgb_for_overlay, cv2.COLOR_RGB2BGR))
 
-            del display_bgr, model_rgb_160, heatmap_rgb, overlay_rgb, overlay_bgr
+            del display_bgr, model_rgb_160, raw_rgb_for_overlay, heatmap_rgb, overlay_rgb, overlay_bgr
 
         # Clinical Triage Matrix
         triage = get_triage_info(grade)

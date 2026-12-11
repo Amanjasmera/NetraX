@@ -12,27 +12,27 @@ class RetinalPreprocessor:
     """
 
     @staticmethod
-    def crop_retina_circle(image_bgr: np.ndarray, tolerance: int = 15) -> np.ndarray:
-        """Crops black background borders around the circular fundus region."""
+    def get_retina_crop_bounds(image_bgr: np.ndarray, tolerance: int = 15) -> Tuple[int, int, int, int]:
+        """Returns (y_min, y_max, x_min, x_max) bounding the circular fundus disc."""
+        h, w = image_bgr.shape[:2]
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
         mask = gray > tolerance
 
         if not np.any(mask):
-            return image_bgr
+            return 0, h, 0, w
 
         row_sums = np.sum(mask, axis=1)
         col_sums = np.sum(mask, axis=0)
-        
+
         valid_rows = np.where(row_sums > 0)[0]
         valid_cols = np.where(col_sums > 0)[0]
 
         if len(valid_rows) == 0 or len(valid_cols) == 0:
-            return image_bgr
+            return 0, h, 0, w
 
-        y_min, y_max = valid_rows[0], valid_rows[-1]
-        x_min, x_max = valid_cols[0], valid_cols[-1]
+        y_min, y_max = int(valid_rows[0]), int(valid_rows[-1]) + 1
+        x_min, x_max = int(valid_cols[0]), int(valid_cols[-1]) + 1
 
-        h, w = image_bgr.shape[:2]
         margin_y = int((y_max - y_min) * 0.02)
         margin_x = int((x_max - x_min) * 0.02)
 
@@ -41,6 +41,12 @@ class RetinalPreprocessor:
         x_min = max(0, x_min - margin_x)
         x_max = min(w, x_max + margin_x)
 
+        return y_min, y_max, x_min, x_max
+
+    @classmethod
+    def crop_retina_circle(cls, image_bgr: np.ndarray, tolerance: int = 15) -> np.ndarray:
+        """Crops black background borders around the circular fundus region."""
+        y_min, y_max, x_min, x_max = cls.get_retina_crop_bounds(image_bgr, tolerance=tolerance)
         return image_bgr[y_min:y_max, x_min:x_max]
 
     @staticmethod

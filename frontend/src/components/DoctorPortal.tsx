@@ -306,11 +306,12 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const [gradeFilter, setGradeFilter] = useState<string>('ALL');
   const [searchTerm, setSearchTerm] = useState<string>('');
 
-  // Synchronized Side-by-Side Zoom (1x..4x) & Pan
+  // Synchronized Side-by-Side Zoom (1x..4x), Pan & Grad-CAM Opacity
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [dragStart, setDragStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [heatmapOpacity, setHeatmapOpacity] = useState<number>(75);
 
   // Doctor Sign-Off & Action Form State
   const [decisionMode, setDecisionMode] = useState<'agree' | 'override'>('agree');
@@ -1338,41 +1339,70 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
             )}
           </div>
 
-          <div className="flex items-center space-x-2 text-xs">
-            <span className="text-slate-400 text-[11px] hidden sm:inline">Synchronized Viewer:</span>
-            <button
-              type="button"
-              onClick={handleZoomOut}
-              disabled={zoom <= 1}
-              className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 transition"
-              title="Zoom Out (-)"
-            >
-              <ZoomOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">-</span>
-            </button>
-            <span className="font-mono text-xs text-teal-300 w-12 text-center font-bold">
-              {zoom.toFixed(1)}x
-            </span>
-            <button
-              type="button"
-              onClick={handleZoomIn}
-              disabled={zoom >= 4}
-              className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 transition"
-              title="Zoom In (+)"
-            >
-              <ZoomIn className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">+</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleResetView}
-              disabled={zoom === 1 && pan.x === 0 && pan.y === 0}
-              className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 hover:text-white disabled:opacity-40 inline-flex items-center space-x-1.5 transition"
-              title="Reset View"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset View</span>
-            </button>
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            {/* Interactive Heatmap Opacity Slider & Scale Legend */}
+            <div className="flex items-center space-x-2.5 px-3 py-1.5 rounded-xl bg-slate-950/90 border border-slate-800">
+              <span className="text-[11px] font-medium text-slate-300 whitespace-nowrap">
+                Heatmap Opacity
+              </span>
+              <input
+                type="range"
+                aria-label="Heatmap Opacity"
+                min={0}
+                max={100}
+                value={heatmapOpacity}
+                onChange={(e) => setHeatmapOpacity(Number(e.target.value))}
+                className="w-20 sm:w-24 accent-amber-400 cursor-pointer"
+              />
+              <span className="font-mono text-[11px] font-bold text-amber-300 w-9 text-right">
+                {heatmapOpacity}%
+              </span>
+              <div className="hidden xl:flex items-center space-x-1.5 pl-2 border-l border-slate-800">
+                <span className="text-[10px] text-slate-400">Low</span>
+                <span
+                  aria-hidden="true"
+                  className="w-14 h-2 rounded-full bg-gradient-to-r from-slate-800 via-amber-400 to-rose-500 border border-white/10"
+                />
+                <span className="text-[10px] font-semibold text-rose-300">Focal Hotspot</span>
+              </div>
+            </div>
+
+            <div className="flex items-center space-x-2">
+              <span className="text-slate-400 text-[11px] hidden sm:inline">Viewer:</span>
+              <button
+                type="button"
+                onClick={handleZoomOut}
+                disabled={zoom <= 1}
+                className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 transition"
+                title="Zoom Out (-)"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">-</span>
+              </button>
+              <span className="font-mono text-xs text-teal-300 w-12 text-center font-bold">
+                {zoom.toFixed(1)}x
+              </span>
+              <button
+                type="button"
+                onClick={handleZoomIn}
+                disabled={zoom >= 4}
+                className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white disabled:opacity-40 transition"
+                title="Zoom In (+)"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">+</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleResetView}
+                disabled={zoom === 1 && pan.x === 0 && pan.y === 0}
+                className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 hover:text-white disabled:opacity-40 inline-flex items-center space-x-1.5 transition"
+                title="Reset View"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset View</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1394,57 +1424,109 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
 
         {/* Generous Unobstructed Side-by-Side Retina Panels */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-          {[
-            {
-              title: `Original Fundus Photo (${targetEyeCode})`,
-              url: rawUrl,
-              emptyText: 'Original retinal photograph unavailable',
-              subtitle: 'Native Capture',
-            },
-            {
-              title: `Grad-CAM Lesion Heatmap (${targetEyeCode})`,
-              url: heatmapUrl,
-              emptyText: inspectIsRetake
-                ? `Retake requested (${inspectQualityStatus}) — heatmap skipped`
-                : 'Grad-CAM heatmap unavailable',
-              subtitle: 'Lesion Attention Overlay',
-            },
-          ].map((pane) => (
-            <div key={pane.title} className="space-y-2">
-              <div className="flex items-center justify-between text-xs font-semibold text-slate-300 px-0.5">
-                <span>{pane.title}</span>
-                {zoom > 1 ? (
-                  <span className="text-[11px] text-sky-400">Click &amp; drag to pan both panels</span>
-                ) : (
-                  <span className="text-[11px] text-slate-500">{pane.subtitle}</span>
-                )}
-              </div>
-              <div
-                onMouseDown={handleMouseDown}
-                onMouseMove={handleMouseMove}
-                onMouseUp={handleMouseUp}
-                onMouseLeave={handleMouseUp}
-                className={`relative h-[440px] lg:h-[500px] w-full rounded-xl overflow-hidden bg-slate-950 border border-slate-800/80 flex items-center justify-center select-none ${
-                  zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
-                }`}
-              >
-                {pane.url ? (
-                  <img
-                    src={resolveAssetUrl(pane.url)}
-                    alt={pane.title}
-                    draggable={false}
-                    style={{
-                      transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                      transition: isDragging ? 'none' : 'transform 0.12s ease-out',
-                    }}
-                    className="w-full h-full object-contain pointer-events-none"
+          {/* Left Panel: Original Fundus Photograph */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-300 px-0.5">
+              <span>Original Fundus Photo ({targetEyeCode})</span>
+              {zoom > 1 ? (
+                <span className="text-[11px] text-sky-400">Click &amp; drag to pan both panels</span>
+              ) : (
+                <span className="text-[11px] text-slate-500">Native Capture</span>
+              )}
+            </div>
+            <div
+              onMouseDown={handleMouseDown}
+              onMouseMove={handleMouseMove}
+              onMouseUp={handleMouseUp}
+              onMouseLeave={handleMouseUp}
+              className={`relative h-[440px] lg:h-[500px] w-full rounded-xl overflow-hidden bg-black border border-slate-800/80 flex items-center justify-center select-none ${
+                zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
+              }`}
+            >
+              {rawUrl ? (
+                <img
+                  src={resolveAssetUrl(rawUrl)}
+                  alt={`Original Fundus Photo (${targetEyeCode})`}
+                  draggable={false}
+                  style={{
+                    transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                    transition: isDragging ? 'none' : 'transform 0.12s ease-out',
+                  }}
+                  className="w-full h-full object-contain pointer-events-none"
+                />
+              ) : (
+                <span className="text-xs text-slate-500 px-4 text-center">
+                  Original retinal photograph unavailable
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Right Panel: Focal Grad-CAM Heatmap Layered Over Original Fundus */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-300 px-0.5 gap-2">
+              <span>Grad-CAM Lesion Heatmap ({targetEyeCode})</span>
+              <div className="flex items-center space-x-2">
+                <div className="flex xl:hidden items-center space-x-1">
+                  <span className="text-[10px] text-slate-400">Low</span>
+                  <span
+                    aria-hidden="true"
+                    className="w-10 h-1.5 rounded-full bg-gradient-to-r from-slate-800 via-amber-400 to-rose-500"
                   />
-                ) : (
-                  <span className="text-xs text-slate-500 px-4 text-center">{pane.emptyText}</span>
-                )}
+                  <span className="text-[10px] text-rose-300">Focal Hotspot</span>
+                </div>
+                <span className="text-[11px] text-slate-500 hidden sm:inline">
+                  Focal Overlay ({heatmapOpacity}%)
+                </span>
               </div>
             </div>
-          ))}
+            <div
+              onMouseDown={handleMouseDown}
+              onMouseMove={handleMouseMove}
+              onMouseUp={handleMouseUp}
+              onMouseLeave={handleMouseUp}
+              className={`relative h-[440px] lg:h-[500px] w-full rounded-xl overflow-hidden bg-black border border-slate-800/80 flex items-center justify-center select-none ${
+                zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
+              }`}
+            >
+              {heatmapUrl ? (
+                <>
+                  {rawUrl && (
+                    <img
+                      src={resolveAssetUrl(rawUrl)}
+                      alt=""
+                      aria-hidden="true"
+                      draggable={false}
+                      style={{
+                        transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                        transition: isDragging ? 'none' : 'transform 0.12s ease-out',
+                      }}
+                      className="w-full h-full object-contain pointer-events-none"
+                    />
+                  )}
+                  <img
+                    src={resolveAssetUrl(heatmapUrl)}
+                    alt={`Grad-CAM Lesion Heatmap (${targetEyeCode})`}
+                    draggable={false}
+                    style={{
+                      opacity: heatmapOpacity / 100,
+                      transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                      transition: isDragging ? 'none' : 'transform 0.12s ease-out, opacity 0.1s ease-out',
+                    }}
+                    className={`${
+                      rawUrl ? 'absolute inset-0' : ''
+                    } w-full h-full object-contain pointer-events-none`}
+                  />
+                </>
+              ) : (
+                <span className="text-xs text-slate-500 px-4 text-center">
+                  {inspectIsRetake
+                    ? `Retake requested (${inspectQualityStatus}) — heatmap skipped`
+                    : 'Grad-CAM heatmap unavailable'}
+                </span>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Repeat-Patient Visit History Comparison Drawer */}
@@ -1515,8 +1597,9 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                   )}
                 </div>
                 <p className="text-[11px] text-slate-300">
-                  Conformal Set: [{inspectPredSet.join(', ')}] • Uncertainty:{' '}
-                  {inspectUncertainty.toFixed(3)}
+                  {inspectPredSet.length > 1
+                    ? `AI Certainty: Uncertain — Possible Grades: [${inspectPredSet.join(', ')}]`
+                    : `AI Certainty: High Certainty — Grade ${inspectPredSet[0] ?? inspectAiGrade}`}
                 </p>
               </div>
             </div>
@@ -1544,74 +1627,81 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/45">
                   Retake: {inspectQualityStatus}
                 </span>
-              ) : inspectLowConfidence || inspectPredSet.length > 1 ? (
+              ) : inspectPredSet.length > 1 ? (
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/50">
-                  Doctor Review Required
+                  Uncertain — Possible Grades: [{inspectPredSet.join(', ')}]
                 </span>
               ) : (
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
-                  High Confidence
+                  High Certainty — Grade {inspectPredSet[0] ?? inspectAiGrade}
                 </span>
               )}
             </div>
 
-            {/* 4 Clean Metric Boxes */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
-                <span className="text-[11px] text-slate-400 block">AI ICDR Grade</span>
-                <span className="font-bold text-lg text-white mt-0.5 block">
-                  {inspectIsRetake ? '—' : `Grade ${inspectAiGrade}`}
+            {/* 2 Clean AI Metric Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800/80">
+                <span className="text-[11px] text-slate-400 block">AI Suggested Stage</span>
+                <span className="font-bold text-base sm:text-lg text-white mt-1 block">
+                  {inspectIsRetake
+                    ? '—'
+                    : `Grade ${inspectAiGrade} — ${
+                        eyeRow.stage_label ||
+                        ICDR_GRADE_OPTIONS.find((opt) => opt.grade === inspectAiGrade)
+                          ?.label.split('—')[1]
+                          ?.trim() ||
+                        'Evaluated'
+                      }`}
                 </span>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
-                <span className="text-[11px] text-slate-400 block">Conformal Set</span>
-                <span className="font-mono font-bold text-lg text-teal-300 mt-0.5 block">
-                  {inspectPredSet.length > 0 ? `[${inspectPredSet.join(', ')}]` : '[]'}
-                </span>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
-                <span className="text-[11px] text-slate-400 block">Uncertainty Score</span>
-                <span className="font-mono font-bold text-lg text-sky-300 mt-0.5 block">
-                  {inspectUncertainty.toFixed(3)}
-                </span>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/80">
-                <span className="text-[11px] text-slate-400 block">Confidence / Status</span>
-                <span className="font-mono font-bold text-base text-emerald-300 mt-0.5 block">
-                  {((eyeRow.model_confidence || 0) * 100).toFixed(1)}%
-                </span>
-                <span className="text-[10px] text-slate-400">
-                  {inspectLowConfidence ? 'Uncertain' : 'High Confidence'}
-                </span>
+              <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800/80">
+                <span className="text-[11px] text-slate-400 block">AI Certainty</span>
+                {inspectIsRetake ? (
+                  <span className="font-bold text-base text-rose-300 mt-1 block">
+                    Retake Required
+                  </span>
+                ) : inspectPredSet.length > 1 ? (
+                  <span className="font-bold text-base text-amber-300 mt-1 block">
+                    Possible Grades: [{inspectPredSet.join(', ')}]
+                  </span>
+                ) : (
+                  <span className="font-bold text-base text-emerald-300 mt-1 block">
+                    High Certainty
+                  </span>
+                )}
               </div>
             </div>
 
-            {/* Lesion Counts Grid */}
+            {/* Doctor-Friendly Lesion Presence Pills (No Noisy Pixel Counts) */}
             <div className="space-y-2">
               <div className="flex items-center space-x-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                 <Microscope className="w-3.5 h-3.5 text-sky-400" />
                 <span>Detected Retinal Lesions</span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                <div className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80">
-                  <span className="text-[11px] text-slate-400 block">Microaneurysms</span>
-                  <b className="text-sm font-mono text-white mt-0.5 block">{maCount}</b>
-                </div>
-                <div className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80">
-                  <span className="text-[11px] text-slate-400 block">Hemorrhages</span>
-                  <b className="text-sm font-mono text-white mt-0.5 block">{hemCount}</b>
-                </div>
-                <div className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80">
-                  <span className="text-[11px] text-slate-400 block">Hard Exudates</span>
-                  <b className="text-sm font-mono text-white mt-0.5 block">{hardExCount}</b>
-                </div>
-                <div className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80">
-                  <span className="text-[11px] text-slate-400 block">Soft Exudates</span>
-                  <b className="text-sm font-mono text-white mt-0.5 block">{softExCount}</b>
-                </div>
+                {[
+                  { label: 'Microaneurysms', detected: maCount > 0 },
+                  { label: 'Hemorrhages', detected: hemCount > 0 },
+                  { label: 'Hard Exudates', detected: hardExCount > 0 },
+                  { label: 'Soft Exudates', detected: softExCount > 0 },
+                ].map((lesion) => (
+                  <div
+                    key={lesion.label}
+                    className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80 space-y-1.5"
+                  >
+                    <span className="text-[11px] text-slate-400 block">{lesion.label}</span>
+                    <span
+                      className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                        lesion.detected
+                          ? 'bg-amber-500/15 text-amber-200 border-amber-500/40'
+                          : 'bg-slate-900 text-slate-400 border-slate-700/80'
+                      }`}
+                    >
+                      {lesion.detected ? 'Detected' : 'Not Detected'}
+                    </span>
+                  </div>
+                ))}
               </div>
             </div>
           </div>
@@ -1630,12 +1720,16 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
             </div>
             <p className="text-slate-200 leading-relaxed">
               {inspectClinicalSummary?.clinical_impression ||
-                `Automated screening suggests ICDR Grade ${inspectAiGrade} (${eyeRow.stage_label}).`}
+                (inspectPredSet.length > 1
+                  ? `Borderline features between ${inspectPredSet
+                      .map((g) => `Grade ${g}`)
+                      .join(' and ')}; clinician verification recommended.`
+                  : `AI screens as ICDR Grade ${inspectAiGrade} with high single-grade certainty.`)}
             </p>
             <p className="text-[11px] text-teal-300/95 pt-1.5 border-t border-slate-800/80">
               <b>Suggested Protocol:</b>{' '}
               {inspectClinicalSummary?.recommended_next_step ||
-                (inspectAiGrade >= 2 || inspectLowConfidence
+                (inspectAiGrade >= 2 || inspectPredSet.length > 1
                   ? 'Ophthalmologist evaluation recommended.'
                   : 'Continue routine annual retinal screening.')}
             </p>
@@ -1795,71 +1889,69 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                 </div>
               )}
 
-              {/* Agree / Override Toggle + Final Verified ICDR Grade (0–4) */}
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                <div className="sm:col-span-6 flex gap-2">
+              {/* Confirm / Override Grade Toggle + Conditional Override Dropdown */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-2.5">
                   <button
                     type="button"
                     onClick={() => {
                       setDecisionMode('agree');
                       setConfirmedGrade(inspectAiGrade);
                     }}
-                    className={`flex-1 py-2.5 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center space-x-1.5 transition ${
+                    className={`flex-1 min-w-[160px] py-2.5 px-4 rounded-xl border text-xs font-semibold flex items-center justify-center space-x-1.5 whitespace-nowrap transition ${
                       decisionMode === 'agree'
                         ? 'bg-emerald-500/20 border-emerald-400 text-white'
                         : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
                     }`}
                   >
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Agree (Grade {inspectAiGrade})</span>
+                    <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>Confirm Grade {inspectAiGrade}</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setDecisionMode('override')}
-                    className={`flex-1 py-2.5 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center space-x-1.5 transition ${
+                    className={`flex-1 min-w-[160px] py-2.5 px-4 rounded-xl border text-xs font-semibold flex items-center justify-center space-x-1.5 whitespace-nowrap transition ${
                       decisionMode === 'override'
                         ? 'bg-amber-500/20 border-amber-400 text-white'
                         : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
                     }`}
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                     <span>Override Grade</span>
                   </button>
                 </div>
 
-                <div className="sm:col-span-6">
-                  <label
-                    htmlFor="final-verified-grade"
-                    className="block text-[11px] font-medium text-slate-400 mb-1"
-                  >
-                    Final Verified ICDR Grade (0–4)
-                  </label>
-                  <select
-                    id="final-verified-grade"
-                    value={decisionMode === 'override' ? confirmedGrade : inspectAiGrade}
-                    onChange={(e) => {
-                      const g = parseInt(e.target.value, 10);
-                      setDecisionMode(g !== inspectAiGrade ? 'override' : 'agree');
-                      setConfirmedGrade(g);
-                    }}
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-teal-400"
-                  >
-                    {ICDR_GRADE_OPTIONS.map((opt) => (
-                      <option key={opt.grade} value={opt.grade}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {decisionMode === 'override' && (
+                  <div>
+                    <label
+                      htmlFor="final-verified-grade"
+                      className="block text-[11px] font-medium text-amber-200 mb-1"
+                    >
+                      Final Verified ICDR Grade (0–4)
+                    </label>
+                    <select
+                      id="final-verified-grade"
+                      value={confirmedGrade}
+                      onChange={(e) => setConfirmedGrade(parseInt(e.target.value, 10))}
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-amber-500/50 text-xs text-white focus:outline-none focus:border-amber-400"
+                    >
+                      {ICDR_GRADE_OPTIONS.map((opt) => (
+                        <option key={opt.grade} value={opt.grade}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
-              {/* One-Click Preset Recommended Next Step Buttons */}
+              {/* One-Click Preset Recommended Next Step Buttons (Non-Clipping Wrap) */}
               <div className="space-y-2.5">
                 <label className="block text-xs font-medium text-slate-300">
                   Recommended Next Step
                 </label>
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap gap-2">
                   {PRESET_CLINICAL_ACTIONS.map((preset) => {
                     const selected = recommendedAction === preset.label;
                     return (
@@ -1867,7 +1959,7 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
                         key={preset.label}
                         type="button"
                         onClick={() => handleSelectPresetAction(preset.label)}
-                        className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition ${
+                        className={`px-3.5 py-2 rounded-xl border text-xs font-medium whitespace-nowrap transition ${
                           selected
                             ? 'bg-teal-500/20 border-teal-400 text-teal-200 font-semibold'
                             : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
