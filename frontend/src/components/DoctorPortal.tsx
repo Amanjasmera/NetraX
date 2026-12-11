@@ -43,6 +43,11 @@ import {
   getStoredUser,
   resolveAssetUrl,
 } from '../services/api';
+import {
+  FinalReportModal,
+  FinalReportEditableScan,
+  FinalReportVisitContext,
+} from './FinalReportModal';
 
 interface DoctorPortalProps {
   activeSection?: 'queue' | 'machine-capture';
@@ -319,10 +324,74 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
   const [reviewFormError, setReviewFormError] = useState<string | null>(null);
   const [isEditingReview, setIsEditingReview] = useState<boolean>(false);
 
-  // Repeat-Patient Visit History Comparison
+  // Repeat-Patient Visit History Comparison & Final Report Modal
   const [patientHistory, setPatientHistory] = useState<PatientHistoryResponse | null>(null);
   const [historyLoading, setHistoryLoading] = useState<boolean>(false);
   const [comparePreviousVisit, setComparePreviousVisit] = useState<boolean>(false);
+  const [reportModalVisit, setReportModalVisit] = useState<FinalReportVisitContext | null>(null);
+
+  const hasCaseAnyVerifiedEye = (c?: GroupedVisitCase | null): boolean => {
+    if (!c) return false;
+    const scans = c.visit_scans || [];
+    if (scans.some((s) => Boolean(s.verified_at))) return true;
+    return (
+      c.visit_status === 'verified' ||
+      c.review_status === 'REVIEWED' ||
+      c.review_status === 'URGENT_FOLLOWUP'
+    );
+  };
+
+  const openFinalReportForCase = (
+    c: GroupedVisitCase,
+    preferredScan?: DoctorQueueScanItem | null
+  ) => {
+    const rawScans = c.visit_scans || [];
+    const editableScans: FinalReportEditableScan[] =
+      rawScans.length > 0
+        ? rawScans.map((s) => ({
+            scan_id: s.scan_id,
+            eye_side: s.eye_side,
+            quality_status: s.quality_status,
+            ai_icdr_grade: s.ai_icdr_grade,
+            predicted_grade: s.predicted_grade,
+            doctor_override_grade: s.doctor_override_grade,
+            doctor_notes: s.doctor_notes,
+            recommended_action: s.recommended_action,
+            verified_at: s.verified_at,
+          }))
+        : c.scan_id
+        ? [
+            {
+              scan_id: c.scan_id,
+              eye_side:
+                String(c.eye_side || '').toUpperCase().includes('LEFT') ||
+                String(c.eye_side || '').toUpperCase().includes('OS')
+                  ? 'OS'
+                  : 'OD',
+              quality_status: c.quality_status,
+              ai_icdr_grade: c.icdr_grade,
+              predicted_grade: c.predicted_grade,
+              doctor_override_grade: c.doctor_final_grade,
+              doctor_notes: c.doctor_suggestion,
+              recommended_action: c.recommended_action,
+              verified_at: c.reviewed_at,
+            },
+          ]
+        : [];
+
+    setReportModalVisit({
+      visitId: c.visit_id,
+      recordId: c.record_id,
+      patientCode: c.patient?.patient_code,
+      patientName: c.patient?.name || c.patient_name,
+      patientPhone: c.patient?.phone,
+      patientEmail: c.patient?.email,
+      nextFollowupDate: c.next_followup_date,
+      doctorName: c.reviewed_by_doctor_name || currentUser?.full_name,
+      initialScanId: preferredScan?.scan_id ?? c.scan_id,
+      scans: editableScans,
+    });
+  };
 
   const selectedCase: GroupedVisitCase | null = selectedVisitKey
     ? queue.find((v) => getVisitKey(v) === selectedVisitKey) ||
@@ -1161,21 +1230,26 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap shrink-0">
-          <a
-            href={
-              resolveAssetUrl(
-                selectedCase.visit_id
-                  ? `/api/visits/${selectedCase.visit_id}/report.pdf`
-                  : `/api/v1/screenings/${selectedCase.record_id}/report.pdf`
-              ) || '#'
-            }
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 text-xs font-semibold transition"
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>1-Click PDF Report</span>
-          </a>
+          {hasCaseAnyVerifiedEye(selectedCase) ? (
+            <button
+              type="button"
+              onClick={() => openFinalReportForCase(selectedCase, activeScan)}
+              className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/50 text-indigo-100 text-xs font-semibold transition shadow-sm"
+            >
+              <FileText className="w-3.5 h-3.5 text-indigo-300" />
+              <span>View Final Report</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled
+              title="Verify at least one eye scan to unlock Final Report preview & send"
+              className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-500 text-xs font-semibold cursor-not-allowed opacity-70"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>View Final Report</span>
+            </button>
+          )}
 
           {hasMultipleVisits && (
             <button
@@ -1660,6 +1734,14 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
               </button>
 
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openFinalReportForCase(selectedCase, activeScan)}
+                  className="px-4 py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/50 text-xs font-semibold text-indigo-100 inline-flex items-center space-x-1.5 transition"
+                >
+                  <FileText className="w-3.5 h-3.5 text-indigo-300" />
+                  <span>View Final Report</span>
+                </button>
                 {otherPendingScan && (
                   <button
                     type="button"
@@ -1868,6 +1950,16 @@ export const DoctorPortal: React.FC<DoctorPortalProps> = ({
           </form>
         )}
       </div>
+
+      {reportModalVisit && (
+        <FinalReportModal
+          visit={reportModalVisit}
+          onClose={() => setReportModalVisit(null)}
+          onReportSaved={async () => {
+            await Promise.all([loadStats(), loadQueue()]);
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -17,7 +17,8 @@ import {
   ScanVerifyPayload,
   FollowUpItem,
   FollowUpWindow,
-  PatientHistoryResponse
+  PatientHistoryResponse,
+  SendVisitReportResponse
 } from '../types';
 
 const useSameOrigin = (import.meta.env.VITE_SAME_ORIGIN || '').trim().toLowerCase() === 'true';
@@ -518,6 +519,52 @@ export async function verifyRetinalScan(scanId: number, payload: ScanVerifyPaylo
     }
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || 'Failed to verify scan in PostgreSQL.');
+  }
+  return res.json();
+}
+
+export async function fetchVisitReportPdfBlob(visitId: number): Promise<Blob> {
+  const res = await safeFetch(`${API_ROOT}/visits/${visitId}/report.pdf?t=${Date.now()}`, {
+    method: 'GET',
+    headers: {
+      ...getAuthHeaders(),
+    },
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error(await readApiErrorDetail(res, 'Failed to load clinic PDF report.'));
+  }
+  return res.blob();
+}
+
+export async function fetchScreeningReportPdfBlob(recordId: string): Promise<Blob> {
+  const res = await safeFetch(`${API_BASE}/screenings/${recordId}/report.pdf?t=${Date.now()}`, {
+    method: 'GET',
+    headers: {
+      ...getAuthHeaders(),
+    },
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error(await readApiErrorDetail(res, 'Failed to load screening PDF report.'));
+  }
+  return res.blob();
+}
+
+export async function sendVisitReportEmail(
+  visitId: number,
+  payload: { recipient_email: string; custom_message?: string }
+): Promise<SendVisitReportResponse> {
+  const res = await safeFetch(`${API_ROOT}/visits/${visitId}/send-report`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getAuthHeaders(),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiErrorDetail(res, 'Failed to send clinical report email.'));
   }
   return res.json();
 }

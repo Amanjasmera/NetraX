@@ -853,6 +853,7 @@ class FollowUpItem(BaseModel):
     patient_code: Optional[str] = None
     full_name: str
     phone: Optional[str] = None
+    patient_email: Optional[str] = None
     last_verified_grade: Optional[int] = None
     recommended_action: Optional[str] = None
     next_followup_date: date
@@ -860,10 +861,17 @@ class FollowUpItem(BaseModel):
     reminder_called: bool = False
     reminded_at: Optional[datetime] = None
     visit_status: str
+    is_reviewed: bool = False
+    scans: List[RetinalScanSummary] = []
 
 
 class VisitReminderUpdatePayload(BaseModel):
     reminder_called: Optional[bool] = None
+
+
+class VisitSendReportPayload(BaseModel):
+    recipient_email: str = Field(..., min_length=5, max_length=160)
+    custom_message: Optional[str] = Field(None, max_length=2000)
 
 
 class ScanVerifyPayload(BaseModel):

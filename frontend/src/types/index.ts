@@ -363,12 +363,40 @@ export interface ClinicDevice {
 
 export type FollowUpWindow = 'all' | '3m' | '6m' | 'overdue';
 
+export interface RetinalScanSummary {
+  id: number;
+  visit_id: number;
+  eye_side: 'OD' | 'OS' | string;
+  original_image_path: string;
+  gradcam_image_path?: string | null;
+  original_image_url?: string | null;
+  gradcam_image_url?: string | null;
+  image_quality_ok: boolean;
+  quality_status: QualityStatus | string;
+  quality_score: number;
+  ai_icdr_grade: number;
+  predicted_grade?: number | null;
+  prediction_set: number[];
+  uncertainty_score: number;
+  is_uncertain: boolean;
+  needs_doctor_review: boolean;
+  llm_clinical_summary?: string | null;
+  clinical_summary?: ClinicalSummary | null;
+  doctor_id?: number | null;
+  doctor_override_grade?: number | null;
+  doctor_notes?: string | null;
+  recommended_action?: string | null;
+  verified_at?: string | null;
+  screening_record_id?: string | null;
+}
+
 export interface FollowUpItem {
   visit_id: number;
   patient_id: number;
   patient_code?: string | null;
   full_name: string;
   phone?: string | null;
+  patient_email?: string | null;
   last_verified_grade?: number | null;
   recommended_action?: string | null;
   next_followup_date: string;
@@ -376,6 +404,20 @@ export interface FollowUpItem {
   reminder_called: boolean;
   reminded_at?: string | null;
   visit_status: string;
+  is_reviewed?: boolean;
+  scans?: RetinalScanSummary[];
+}
+
+export interface SendVisitReportResponse {
+  status: 'sent' | 'fallback' | string;
+  delivery_method: 'smtp' | 'mailto_fallback' | string;
+  visit_id: number;
+  recipient_email: string;
+  subject: string;
+  message: string;
+  summary_text: string;
+  report_url?: string | null;
+  mailto_url?: string | null;
 }
 
 export interface PatientHistoryScanItem {

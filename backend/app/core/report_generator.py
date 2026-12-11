@@ -1,7 +1,9 @@
+import base64
+import io
 import os
 from pathlib import Path
 from datetime import datetime
-from typing import Optional, Dict, Any, Union
+from typing import Optional, Dict, Any, Union, Iterable
 from xml.sax.saxutils import escape
 
 from reportlab.lib.pagesizes import letter
@@ -10,51 +12,76 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image, KeepTogether, HRFlowable
 )
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
 
-from app.config import REPORT_DIR
+from app.config import REPORT_DIR, UPLOAD_DIR, DATA_DIR, BASE_DIR
 from app.core.triage import get_triage_info, get_iqa_rejection_triage
 
-# Register Unicode fonts for Devanagari Hindi across Windows & Linux Docker containers
-HINDI_FONT = "Helvetica"
-HINDI_FONT_BOLD = "Helvetica-Bold"
 
-try:
-    font_candidates = [
-        ("Nirmala", Path("C:/Windows/Fonts/Nirmala.ttc"), 0),
-        ("NotoDeva", Path("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"), None),
-        ("DejaVuSans", Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"), None),
-    ]
-    loaded = False
-    for fname, fpath, sub_idx in font_candidates:
-        if fpath.exists():
-            if sub_idx is not None:
-                pdfmetrics.registerFont(TTFont(fname, str(fpath), subfontIndex=sub_idx))
-            else:
-                pdfmetrics.registerFont(TTFont(fname, str(fpath)))
-            HINDI_FONT = fname
-            HINDI_FONT_BOLD = fname
-            loaded = True
-            break
-    if not loaded and Path("C:/Windows/Fonts/arial.ttf").exists():
-        pdfmetrics.registerFont(TTFont("Arial", "C:/Windows/Fonts/arial.ttf"))
-        pdfmetrics.registerFont(TTFont("Arial-Bold", "C:/Windows/Fonts/arialbd.ttf"))
-        HINDI_FONT = "Arial"
-        HINDI_FONT_BOLD = "Arial-Bold"
-except Exception as font_err:
-    print(f"Notice: Unicode font registration fallback to Helvetica ({font_err})")
+def _format_pdf_text(text: Any) -> str:
+    """Safely escapes XML characters and converts newlines to ReportLab <br/> line breaks."""
+    raw = str(text or "").replace("\r\n", "\n").strip()
+    if not raw:
+        return ""
+    return "<br/>".join(escape(line) for line in raw.split("\n"))
 
 
 class PDFReportGenerator:
     """
-    Medical-grade Bilingual (English & Hindi) PDF Screening Report Generator.
-    Supports pulling structured data directly from SQLite DB or from dictionary.
-    Includes:
-      - Systemic Risk Stratification & Next Screening Interval
-      - Bilingual (English + Hindi) patient explanations
-      - Suspected microvascular lesions & multi-modal explainability maps
+    Medical-grade English Clinical PDF Screening Report Generator.
+    Pulls structured patient, scan, conformal, clinical summary, and verification data
+    directly from PostgreSQL / SQLite or a screening dictionary.
     """
+
+    @staticmethod
+    def _resolve_image_source(candidate: Any) -> Optional[Union[str, io.BytesIO]]:
+        """
+        Resolves image candidates across local filesystem paths, Docker container paths,
+        API file URLs (/api/v1/files/<name>), raw bytes/BytesIO buffers, or base64 data URIs.
+        """
+        if candidate is None or candidate == "":
+            return None
+
+        if isinstance(candidate, io.BytesIO):
+            candidate.seek(0)
+            return candidate
+
+        if isinstance(candidate, (bytes, bytearray)):
+            return io.BytesIO(bytes(candidate))
+
+        cand_str = str(candidate).strip()
+        if not cand_str:
+            return None
+
+        # 1. Base64 data URI support (e.g. data:image/jpeg;base64,...)
+        if cand_str.startswith("data:image/") and ";base64," in cand_str:
+            try:
+                b64_payload = cand_str.split(";base64,", 1)[1]
+                return io.BytesIO(base64.b64decode(b64_payload))
+            except Exception:
+                return None
+
+        # Strip query params / fragments if candidate came from a URL
+        clean_ref = cand_str.split("?", 1)[0].split("#", 1)[0].strip()
+
+        # 2. Direct path check on current host
+        direct_path = Path(clean_ref)
+        if direct_path.exists() and direct_path.is_file():
+            return str(direct_path)
+
+        # 3. Relative paths or cross-OS/Docker paths -> check UPLOAD_DIR, DATA_DIR, BASE_DIR
+        normalized_rel = clean_ref.replace("\\", "/").lstrip("/")
+        filename = Path(normalized_rel).name
+        candidate_paths = [
+            UPLOAD_DIR / filename,
+            DATA_DIR / filename,
+            BASE_DIR / normalized_rel,
+            BASE_DIR / "uploads" / filename,
+        ]
+        for path_opt in candidate_paths:
+            if filename and path_opt.exists() and path_opt.is_file():
+                return str(path_opt)
+
+        return None
 
     @classmethod
     def generate_report(
@@ -139,18 +166,34 @@ class PDFReportGenerator:
             "Body",
             parent=styles["Normal"],
             fontSize=8,
-            leading=11,
+            leading=11.5,
             textColor=colors.HexColor("#1E293B"),
-            fontName="Helvetica"
+            fontName="Helvetica",
+            wordWrap="LTR",
         )
 
-        hindi_style = ParagraphStyle(
-            "BodyHindi",
+        summary_label_style = ParagraphStyle(
+            "SummaryLabel",
             parent=styles["Normal"],
             fontSize=8,
-            leading=11,
+            leading=11.5,
+            textColor=colors.HexColor("#0F172A"),
+            fontName="Helvetica-Bold",
+            wordWrap="LTR",
+            spaceBefore=0,
+            spaceAfter=0,
+        )
+
+        summary_body_style = ParagraphStyle(
+            "SummaryBody",
+            parent=styles["Normal"],
+            fontSize=8,
+            leading=11.5,
             textColor=colors.HexColor("#1E293B"),
-            fontName=HINDI_FONT
+            fontName="Helvetica",
+            wordWrap="LTR",
+            spaceBefore=0,
+            spaceAfter=0,
         )
 
         bold_style = ParagraphStyle(
@@ -195,7 +238,7 @@ class PDFReportGenerator:
                 Paragraph("Diabetic Retinopathy Tele-Ophthalmology &amp; Clinical Decision Support", subtitle_style),
                 Paragraph(f"<b>Generated:</b> {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}", subtitle_style),
             ],
-        ], colWidths=[355, 195])
+        ], colWidths=[353, 195])
         header_table.setStyle(TableStyle([
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ('ALIGN', (1, 0), (1, -1), 'RIGHT'),
@@ -295,11 +338,12 @@ class PDFReportGenerator:
                 Paragraph(f"<b>IQA Gate:</b> {quality_gate_label}", body_style)
             ]
         ]
-        patient_table = Table(patient_data, colWidths=[175, 195, 180])
+        patient_table = Table(patient_data, colWidths=[175, 193, 180])
         patient_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
             ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
             ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ('TOPPADDING', (0, 0), (-1, -1), 4),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
             ('LEFTPADDING', (0, 0), (-1, -1), 6),
@@ -378,11 +422,11 @@ class PDFReportGenerator:
 
         triage_box = [
             [
-                Paragraph(f"<font color='white'><b>CLINICAL TRIAGE: {escape(str(triage['grade_code']))} — {escape(str(triage['title_en']).upper())}</b></font>", ParagraphStyle("BadgeT", parent=bold_style, textColor=colors.white, fontSize=9.5)),
+                Paragraph(f"<font color='white'><b>CLINICAL TRIAGE: {escape(str(triage['grade_code']))} - {escape(str(triage['title_en']).upper())}</b></font>", ParagraphStyle("BadgeT", parent=bold_style, textColor=colors.white, fontSize=9.5)),
                 Paragraph(f"<font color='white'><b>REFERRAL PROTOCOL: {escape(str(triage['urgency_label_en']).upper())}</b></font>", ParagraphStyle("BadgeU", parent=bold_style, textColor=colors.white, alignment=2, fontSize=9))
             ]
         ]
-        t_table = Table(triage_box, colWidths=[350, 200])
+        t_table = Table(triage_box, colWidths=[348, 200])
         t_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), urgency_color),
             ('TOPPADDING', (0, 0), (-1, -1), 4),
@@ -395,21 +439,22 @@ class PDFReportGenerator:
         # Risk Stratification & Screening Interval Table
         risk_interval_data = [
             [
-                Paragraph("<b>Systemic Risk Stratification:</b>", bold_style),
-                Paragraph(f"<b>{triage['systemic_risk']}</b>", body_style)
+                Paragraph("<b>Systemic Risk Stratification:</b>", summary_label_style),
+                Paragraph(f"<b>{_format_pdf_text(triage['systemic_risk'])}</b>", summary_body_style)
             ],
             [
-                Paragraph("<b>Next Screening Interval:</b>", bold_style),
-                Paragraph(f"<b>{triage['next_interval']}</b>", body_style)
+                Paragraph("<b>Next Screening Interval:</b>", summary_label_style),
+                Paragraph(f"<b>{_format_pdf_text(triage['next_interval'])}</b>", summary_body_style)
             ]
         ]
-        risk_table = Table(risk_interval_data, colWidths=[170, 380])
+        risk_table = Table(risk_interval_data, colWidths=[170, 378])
         risk_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
             ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
             ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
-            ('TOPPADDING', (0, 0), (-1, -1), 4),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 5),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
             ('LEFTPADDING', (0, 0), (-1, -1), 6),
             ('RIGHTPADDING', (0, 0), (-1, -1), 6),
         ]))
@@ -417,42 +462,38 @@ class PDFReportGenerator:
         elements.append(Spacer(1, 8))
 
         # =====================================================================
-        # 5. BILINGUAL (ENGLISH + HINDI) PATIENT EXPLANATIONS & ACTION PLAN
+        # 5. CLINICAL OBSERVATIONS, PROTOCOL & PATIENT INSTRUCTIONS (ENGLISH)
         # =====================================================================
-        clinical_obs_en = escape(str(triage.get("clinical_findings_en", "")))
-        clinical_obs_hi = escape(str(triage.get("clinical_findings_hi") or triage.get("title_hi", "")))
-        action_obs_en = escape(str(triage.get("action_en", "")))
-        action_obs_hi = escape(str(triage.get("action_hi") or triage.get("urgency_label_hi", "")))
-        patient_exp_en = escape(str(triage.get("patient_explanation_en", "")))
-        patient_exp_hi = escape(str(triage.get("patient_explanation_hi", "")))
+        clinical_obs_en = _format_pdf_text(triage.get("clinical_findings_en", ""))
+        action_obs_en = _format_pdf_text(triage.get("action_en", ""))
+        patient_exp_en = _format_pdf_text(triage.get("patient_explanation_en", ""))
 
-        obs_label_en = "Quality Gate Findings (English):" if not iqa_passed else "Clinical Observations (English):"
-        obs_label_hi = "गुणवत्ता जांच विवरण (Hindi):" if not iqa_passed else "नैदानिक विवरण (Hindi):"
-        act_label_en = "Recapture Instructions (English):" if not iqa_passed else "Recommended Clinical Protocol:"
-        act_label_hi = "पुनः स्कैन निर्देश (Hindi):" if not iqa_passed else "अनुशंसित परामर्श (Hindi):"
+        obs_label_en = "Quality Gate Findings:" if not iqa_passed else "Clinical Observations:"
+        act_label_en = "Recapture Instructions:" if not iqa_passed else "Recommended Clinical Protocol:"
 
         findings_table = Table([
             [
-                Paragraph(f"<b>{obs_label_en}</b><br/>" + clinical_obs_en, body_style),
-                Paragraph(f"<b>{obs_label_hi}</b><br/>" + clinical_obs_hi, hindi_style)
+                Paragraph(f"<b>{obs_label_en}</b>", summary_label_style),
+                Paragraph(clinical_obs_en or "N/A", summary_body_style),
             ],
             [
-                Paragraph(f"<b>{act_label_en}</b><br/>" + action_obs_en, body_style),
-                Paragraph(f"<b>{act_label_hi}</b><br/>" + action_obs_hi, hindi_style)
+                Paragraph(f"<b>{act_label_en}</b>", summary_label_style),
+                Paragraph(action_obs_en or "N/A", summary_body_style),
             ],
             [
-                Paragraph("<b>Patient Explanation (English):</b><br/>" + patient_exp_en, body_style),
-                Paragraph("<b>मरीज के लिए परामर्श (Hindi):</b><br/>" + patient_exp_hi, hindi_style)
-            ]
-        ], colWidths=[275, 275])
+                Paragraph("<b>Patient Instructions:</b>", summary_label_style),
+                Paragraph(patient_exp_en or "Follow routine retinal screening guidance.", summary_body_style),
+            ],
+        ], colWidths=[140, 408])
         findings_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F1F5F9")),
             ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
             ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-            ('TOPPADDING', (0, 0), (-1, -1), 4),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-            ('LEFTPADDING', (0, 0), (-1, -1), 6),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 5),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+            ('LEFTPADDING', (0, 0), (-1, -1), 7),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 7),
         ]))
         elements.append(findings_table)
         elements.append(Spacer(1, 8))
@@ -460,35 +501,53 @@ class PDFReportGenerator:
         # =====================================================================
         # 6. MULTI-MODAL DIAGNOSTIC IMAGING & LESION MAPS
         # =====================================================================
+        lesions_dict = screening_data.get("lesions") or {}
+        eye_norm = "OS" if str(screening_data.get("eye_side", "")).upper() in ("LEFT", "OS") else "OD"
+        matching_scan = next(
+            (sc for sc in visit_scans_rows if str(sc.eye_side).upper() == eye_norm),
+            visit_scans_rows[0] if visit_scans_rows else None,
+        )
+
         raw_path = screening_data.get("raw_image_path")
         prep_path = screening_data.get("preprocessed_image_path")
         gradcam_path = pred.get("gradcam_path")
-        mask_path = (screening_data.get("lesions") or {}).get("mask_path")
+        mask_path = lesions_dict.get("mask_path")
 
-        def safe_image(path_str):
-            if path_str and Path(path_str).exists():
+        raw_url = screening_data.get("raw_image_url")
+        prep_url = screening_data.get("preprocessed_image_url")
+        gradcam_url = pred.get("gradcam_url") or screening_data.get("heatmap_image_url")
+        mask_url = lesions_dict.get("mask_url")
+        db_orig = matching_scan.original_image_path if matching_scan else None
+        db_grad = matching_scan.gradcam_image_path if matching_scan else None
+
+        def safe_image(primary_cand: Any, fallback_cands: Optional[Iterable[Any]] = None):
+            candidates = [primary_cand, *(fallback_cands or ())]
+            for cand in candidates:
+                resolved = cls._resolve_image_source(cand)
+                if resolved is None:
+                    continue
                 try:
-                    return Image(str(path_str), width=125, height=125)
+                    return Image(resolved, width=122, height=122, kind='proportional')
                 except Exception:
-                    pass
-            return Paragraph("Image<br/>Unavailable", body_style)
+                    continue
+            return Paragraph("Scan Image<br/>Pending", body_style)
 
         if not iqa_passed:
             elements.append(Paragraph("Image Quality Gate Assessment (Retake Required)", section_heading))
             score_str = f"{float(quality_score):.2f}" if quality_score is not None else "N/A"
             retake_table = Table([
                 [
-                    safe_image(raw_path),
+                    safe_image(raw_path, [raw_url, db_orig, db_grad]),
                     Paragraph(
                         f"<b>Quality Status:</b> <font color='#B45309'><b>Retake Required ({escape(quality_status)})</b></font><br/>"
                         f"<b>Quality Score:</b> {score_str}<br/>"
                         f"<b>Automated Screening Decision:</b> AI Diabetic Retinopathy grading skipped to prevent unreliable staging.<br/>"
-                        f"<b>Failure Reason:</b> {escape(str(triage.get('clinical_findings_en', 'Sub-optimal fundus clarity')))}<br/>"
-                        f"<b>Recapture Instructions:</b> {escape(str(triage.get('action_en', 'Capture a well-illuminated, focused fundus photo.')))}",
-                        body_style
+                        f"<b>Failure Reason:</b> {_format_pdf_text(triage.get('clinical_findings_en', 'Sub-optimal fundus clarity'))}<br/>"
+                        f"<b>Recapture Instructions:</b> {_format_pdf_text(triage.get('action_en', 'Capture a well-illuminated, focused fundus photo.'))}",
+                        summary_body_style
                     )
                 ]
-            ], colWidths=[140, 410])
+            ], colWidths=[140, 408])
             retake_table.setStyle(TableStyle([
                 ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#FFFBEB")),
                 ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor("#F59E0B")),
@@ -503,10 +562,10 @@ class PDFReportGenerator:
         else:
             elements.append(Paragraph("Multi-Modal Diagnostic Imaging & Explainability Maps", section_heading))
             row_images = [
-                safe_image(raw_path),
-                safe_image(prep_path),
-                safe_image(gradcam_path),
-                safe_image(mask_path)
+                safe_image(raw_path, [raw_url, db_orig, gradcam_path, db_grad]),
+                safe_image(prep_path, [prep_url, raw_path, raw_url, db_orig]),
+                safe_image(gradcam_path, [gradcam_url, db_grad, raw_path, raw_url, db_orig]),
+                safe_image(mask_path, [mask_url, gradcam_path, gradcam_url, db_grad, raw_path, raw_url])
             ]
             row_labels = [
                 Paragraph("<div align='center'><b>1. Raw Fundus Photo</b></div>", body_style),
@@ -538,38 +597,39 @@ class PDFReportGenerator:
             soft_ex_c = lesions.get("soft_exudate_count", lesions.get("soft_exudates", 0))
 
             review_status_html = (
-                "<font color='#D97706'><b>YES — DOCTOR REVIEW REQUIRED</b></font>"
+                "<font color='#D97706'><b>YES - DOCTOR REVIEW REQUIRED</b></font>"
                 if needs_review_flag
-                else "<font color='#059669'><b>NO — HIGH CONFIDENCE</b></font>"
+                else "<font color='#059669'><b>NO - HIGH CONFIDENCE</b></font>"
             )
 
             metrics_table = Table([
                 [
-                    Paragraph("<b>Suspected Microvascular Biomarkers:</b>", bold_style),
-                    Paragraph(f"• Microaneurysms: <b>{ma_c}</b>  • Hemorrhages: <b>{he_c}</b>  • Hard Exudates: <b>{hard_ex_c}</b>  • Soft Exudates: <b>{soft_ex_c}</b>", body_style)
+                    Paragraph("<b>Suspected Microvascular Biomarkers:</b>", summary_label_style),
+                    Paragraph(f"Microaneurysms: <b>{ma_c}</b> | Hemorrhages: <b>{he_c}</b> | Hard Exudates: <b>{hard_ex_c}</b> | Soft Exudates: <b>{soft_ex_c}</b>", summary_body_style)
                 ],
                 [
-                    Paragraph("<b>5-Class ICDR Softmax Distribution:</b>", bold_style),
-                    Paragraph(prob_str, body_style)
+                    Paragraph("<b>5-Class ICDR Softmax Distribution:</b>", summary_label_style),
+                    Paragraph(prob_str, summary_body_style)
                 ],
                 [
-                    Paragraph("<b>Model Provenance & Active Learning:</b>", bold_style),
-                    Paragraph(f"{escape(str(pred.get('model_provenance', 'EfficientNet-B0')))} | Active Learning Dataset Tag: <b>Indore_Hub_v2</b> | Temp: {pred.get('temperature', 1.0):.2f}", body_style)
+                    Paragraph("<b>Model Provenance & Active Learning:</b>", summary_label_style),
+                    Paragraph(f"{escape(str(pred.get('model_provenance', 'EfficientNet-B0')))} | Dataset Tag: <b>Indore_Hub_v2</b> | Temp: {pred.get('temperature', 1.0):.2f}", summary_body_style)
                 ],
                 [
-                    Paragraph("<b>Split Conformal Uncertainty & Safety Gate:</b>", bold_style),
+                    Paragraph("<b>Split Conformal Uncertainty & Safety Gate:</b>", summary_label_style),
                     Paragraph(
                         f"Conformal Set: <b>{escape(conformal_set_str)}</b> | "
                         f"Uncertainty Score: <b>{uncertainty_val:.3f}</b> | "
                         f"Needs Doctor Review: {review_status_html}",
-                        body_style
+                        summary_body_style
                     )
                 ]
-            ], colWidths=[185, 365])
+            ], colWidths=[185, 363])
             metrics_table.setStyle(TableStyle([
                 ('LINEBELOW', (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
-                ('TOPPADDING', (0, 0), (-1, -1), 2.5),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 2.5),
+                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                ('TOPPADDING', (0, 0), (-1, -1), 3.5),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 3.5),
             ]))
             elements.append(metrics_table)
             elements.append(Spacer(1, 8))
@@ -582,27 +642,28 @@ class PDFReportGenerator:
                 elements.append(Paragraph(f"Grounded Clinical Summary ({summary_source})", section_heading))
                 summary_rows = [
                     [
-                        Paragraph("<b>Clinical Impression (Doctor):</b>", bold_style),
-                        Paragraph(escape(str(clinical_summary_data.get("clinical_impression", ""))), body_style),
+                        Paragraph("<b>Clinical Impression:</b>", summary_label_style),
+                        Paragraph(_format_pdf_text(clinical_summary_data.get("clinical_impression", "")), summary_body_style),
                     ],
                     [
-                        Paragraph("<b>Patient Explanation:</b>", bold_style),
-                        Paragraph(escape(str(clinical_summary_data.get("patient_explanation", ""))), body_style),
+                        Paragraph("<b>Patient Explanation:</b>", summary_label_style),
+                        Paragraph(_format_pdf_text(clinical_summary_data.get("patient_explanation", "")), summary_body_style),
                     ],
                     [
-                        Paragraph("<b>Recommended Next Step:</b>", bold_style),
-                        Paragraph(escape(str(clinical_summary_data.get("recommended_next_step", ""))), body_style),
+                        Paragraph("<b>Recommended Next Step:</b>", summary_label_style),
+                        Paragraph(_format_pdf_text(clinical_summary_data.get("recommended_next_step", "")), summary_body_style),
                     ],
                 ]
-                summary_table = Table(summary_rows, colWidths=[170, 380])
+                summary_table = Table(summary_rows, colWidths=[140, 360], hAlign="LEFT")
                 summary_table.setStyle(TableStyle([
                     ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F0FDFA")),
-                    ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor("#99F6E4")),
+                    ('BOX', (0, 0), (-1, -1), 0.6, colors.HexColor("#5EEAD4")),
                     ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#CCFBF1")),
-                    ('TOPPADDING', (0, 0), (-1, -1), 4),
-                    ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-                    ('LEFTPADDING', (0, 0), (-1, -1), 6),
-                    ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+                    ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                    ('TOPPADDING', (0, 0), (-1, -1), 6),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+                    ('LEFTPADDING', (0, 0), (-1, -1), 8),
+                    ('RIGHTPADDING', (0, 0), (-1, -1), 8),
                 ]))
                 elements.append(summary_table)
                 elements.append(Spacer(1, 8))
@@ -667,23 +728,24 @@ class PDFReportGenerator:
                     sc_set_str = "{" + ", ".join(f"Grade {g}" for g in sc_set) + "}"
                     sc_review = "Yes" if getattr(sc, "needs_doctor_review", sc.is_uncertain) else "No"
                     note_lbl = (
-                        f"Conformal Set: {sc_set_str} • Uncertainty: {float(sc.uncertainty_score or 0.0):.3f} • Review Needed: {sc_review}"
-                        + (f" • {sc.doctor_notes}" if sc.doctor_notes else "")
+                        f"Conformal Set: {sc_set_str} | Uncertainty: {float(sc.uncertainty_score or 0.0):.3f} | Review Needed: {sc_review}"
+                        + (f" | {sc.doctor_notes}" if sc.doctor_notes else "")
                     )
                 eye_rows.append([
-                    Paragraph(f"<b>{escape(str(sc.eye_side))}</b>", body_style),
-                    Paragraph(escape(ai_lbl), body_style),
-                    Paragraph(escape(ver_lbl), body_style),
-                    Paragraph(escape(note_lbl), body_style),
+                    Paragraph(f"<b>{escape(str(sc.eye_side))}</b>", summary_label_style),
+                    Paragraph(_format_pdf_text(ai_lbl), summary_body_style),
+                    Paragraph(_format_pdf_text(ver_lbl), summary_body_style),
+                    Paragraph(_format_pdf_text(note_lbl), summary_body_style),
                 ])
-            eyes_table = Table(eye_rows, colWidths=[45, 130, 145, 230])
+            eyes_table = Table(eye_rows, colWidths=[45, 130, 145, 228])
             eyes_table.setStyle(TableStyle([
                 ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
                 ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor("#F8FAFC")),
                 ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
                 ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
-                ('TOPPADDING', (0, 0), (-1, -1), 3),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                ('TOPPADDING', (0, 0), (-1, -1), 4),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
                 ('LEFTPADDING', (0, 0), (-1, -1), 5),
                 ('RIGHTPADDING', (0, 0), (-1, -1), 5),
             ]))
@@ -691,13 +753,21 @@ class PDFReportGenerator:
             if visit_scans_rows:
                 od_scan = next((s for s in visit_scans_rows if str(s.eye_side).upper() in ("OD", "RIGHT")), None)
                 os_scan = next((s for s in visit_scans_rows if str(s.eye_side).upper() in ("OS", "LEFT")), None)
-                od_img_cell = safe_image(od_scan.original_image_path) if od_scan else Paragraph("Right Eye (OD)<br/>Not Captured", body_style)
-                os_img_cell = safe_image(os_scan.original_image_path) if os_scan else Paragraph("Left Eye (OS)<br/>Not Captured", body_style)
+                od_img_cell = (
+                    safe_image(od_scan.original_image_path, [od_scan.gradcam_image_path, raw_path if eye_norm == "OD" else None, raw_url if eye_norm == "OD" else None])
+                    if od_scan
+                    else Paragraph("Right Eye (OD)<br/>Not Captured", body_style)
+                )
+                os_img_cell = (
+                    safe_image(os_scan.original_image_path, [os_scan.gradcam_image_path, raw_path if eye_norm == "OS" else None, raw_url if eye_norm == "OS" else None])
+                    if os_scan
+                    else Paragraph("Left Eye (OS)<br/>Not Captured", body_style)
+                )
                 od_grade_str = (
                     f"Retake ({od_scan.quality_status})"
                     if od_scan and od_scan.quality_status != "PASS"
                     else (
-                        f"AI Grade {od_scan.ai_icdr_grade} • Verified Grade {od_scan.doctor_override_grade if od_scan.doctor_override_grade is not None else 'Pending'}"
+                        f"AI Grade {od_scan.ai_icdr_grade} | Verified Grade {od_scan.doctor_override_grade if od_scan.doctor_override_grade is not None else 'Pending'}"
                         if od_scan
                         else "Not Scanned"
                     )
@@ -706,7 +776,7 @@ class PDFReportGenerator:
                     f"Retake ({os_scan.quality_status})"
                     if os_scan and os_scan.quality_status != "PASS"
                     else (
-                        f"AI Grade {os_scan.ai_icdr_grade} • Verified Grade {os_scan.doctor_override_grade if os_scan.doctor_override_grade is not None else 'Pending'}"
+                        f"AI Grade {os_scan.ai_icdr_grade} | Verified Grade {os_scan.doctor_override_grade if os_scan.doctor_override_grade is not None else 'Pending'}"
                         if os_scan
                         else "Not Scanned"
                     )
@@ -714,12 +784,12 @@ class PDFReportGenerator:
                 bilateral_table = Table(
                     [
                         [
-                            Paragraph(f"<b>Right Eye (OD)</b> — {escape(od_grade_str)}", bold_style),
-                            Paragraph(f"<b>Left Eye (OS)</b> — {escape(os_grade_str)}", bold_style),
+                            Paragraph(f"<b>Right Eye (OD)</b> - {escape(od_grade_str)}", bold_style),
+                            Paragraph(f"<b>Left Eye (OS)</b> - {escape(os_grade_str)}", bold_style),
                         ],
                         [od_img_cell, os_img_cell],
                     ],
-                    colWidths=[275, 275],
+                    colWidths=[274, 274],
                 )
                 bilateral_table.setStyle(TableStyle([
                     ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#F1F5F9")),
@@ -734,32 +804,33 @@ class PDFReportGenerator:
                 elements.append(bilateral_table)
                 elements.append(Spacer(1, 6))
 
-            elements.append(Paragraph("Clinic Visit — Both Eyes (OD / OS) Screening Summary", section_heading))
+            elements.append(Paragraph("Clinic Visit - Both Eyes (OD / OS) Screening Summary", section_heading))
             elements.append(eyes_table)
             elements.append(Spacer(1, 6))
 
         doc_table = Table([
             [
-                Paragraph(f"<b>Reviewing Clinician:</b> {escape(str(doc_name))}", body_style),
-                Paragraph(f"<b>Doctor Confirmed Grade:</b> {doc_grade}", body_style),
-                Paragraph(f"<b>Digital Stamp:</b> <font color='{'#059669' if stamp_status == 'VERIFIED & SIGNED' else '#D97706'}'><b>✓ {stamp_status}</b></font>", body_style)
+                Paragraph(f"<b>Reviewing Clinician:</b> {escape(str(doc_name))}", summary_body_style),
+                Paragraph(f"<b>Doctor Confirmed Grade:</b> {doc_grade}", summary_body_style),
+                Paragraph(f"<b>Digital Stamp:</b> <font color='{'#059669' if stamp_status == 'VERIFIED & SIGNED' else '#D97706'}'><b>[{stamp_status}]</b></font>", summary_body_style)
             ],
             [
-                Paragraph(f"<b>Doctor Clinical Notes:</b> {escape(str(doc_notes))}", body_style),
-                Paragraph(f"<b>Recommended Procedure / Action:</b> {escape(str(recommended_action_txt))}", body_style),
-                Paragraph(f"<b>Next Follow-Up Date:</b> {escape(str(followup_txt))}<br/><b>Verified At:</b> {escape(str(reviewed_time_str))}", body_style)
+                Paragraph(f"<b>Doctor Clinical Notes:</b> {_format_pdf_text(doc_notes)}", summary_body_style),
+                Paragraph(f"<b>Recommended Procedure / Action:</b> {_format_pdf_text(recommended_action_txt)}", summary_body_style),
+                Paragraph(f"<b>Next Follow-Up Date:</b> {escape(str(followup_txt))}<br/><b>Verified At:</b> {escape(str(reviewed_time_str))}", summary_body_style)
             ],
             [
-                Paragraph(f"<b>Clinician Name:</b> {escape(str(doc_name))}", body_style),
-                Paragraph("<b>Signature:</b> _________________________________", body_style),
-                Paragraph(f"<b>Clinic Date:</b> {escape(str(visit_date_str))}", body_style)
+                Paragraph(f"<b>Clinician Name:</b> {escape(str(doc_name))}", summary_body_style),
+                Paragraph("<b>Signature:</b> _________________________________", summary_body_style),
+                Paragraph(f"<b>Clinic Date:</b> {escape(str(visit_date_str))}", summary_body_style)
             ]
-        ], colWidths=[200, 195, 155])
+        ], colWidths=[198, 195, 155])
         doc_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
             ('BOX', (0, 0), (-1, -1), 0.75, colors.HexColor("#0D9488") if stamp_status == "VERIFIED & SIGNED" else colors.HexColor("#CBD5E1")),
-            ('TOPPADDING', (0, 0), (-1, -1), 4),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 5),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
             ('LEFTPADDING', (0, 0), (-1, -1), 6),
             ('RIGHTPADDING', (0, 0), (-1, -1), 6),
         ]))

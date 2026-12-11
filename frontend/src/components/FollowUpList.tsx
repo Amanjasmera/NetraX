@@ -8,9 +8,15 @@ import {
   CheckCircle2,
   AlertTriangle,
   Clock,
+  FileText,
 } from 'lucide-react';
 import { FollowUpItem, FollowUpWindow } from '../types';
 import { getFollowUps, updateVisitReminderStatus } from '../services/api';
+import {
+  FinalReportModal,
+  FinalReportEditableScan,
+  FinalReportVisitContext,
+} from './FinalReportModal';
 
 const WINDOW_TABS: { key: FollowUpWindow; label: string }[] = [
   { key: 'all', label: 'All Scheduled' },
@@ -26,6 +32,31 @@ export const FollowUpList: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [copiedVisitId, setCopiedVisitId] = useState<number | null>(null);
   const [updatingId, setUpdatingId] = useState<number | null>(null);
+  const [reportModalVisit, setReportModalVisit] = useState<FinalReportVisitContext | null>(null);
+
+  const openFinalReportForFollowUp = (item: FollowUpItem) => {
+    const scans: FinalReportEditableScan[] = (item.scans || []).map((sc) => ({
+      scan_id: sc.id,
+      eye_side: sc.eye_side,
+      quality_status: sc.quality_status,
+      ai_icdr_grade: sc.ai_icdr_grade,
+      predicted_grade: sc.predicted_grade,
+      doctor_override_grade: sc.doctor_override_grade,
+      doctor_notes: sc.doctor_notes,
+      recommended_action: sc.recommended_action,
+      verified_at: sc.verified_at,
+    }));
+
+    setReportModalVisit({
+      visitId: item.visit_id,
+      patientCode: item.patient_code,
+      patientName: item.full_name,
+      patientPhone: item.phone,
+      patientEmail: item.patient_email,
+      nextFollowupDate: item.next_followup_date,
+      scans,
+    });
+  };
 
   const loadFollowUps = async (win: FollowUpWindow = windowFilter) => {
     try {
@@ -171,7 +202,7 @@ export const FollowUpList: React.FC = () => {
                   <th className="py-3.5 px-4 font-semibold">Last Verified Grade</th>
                   <th className="py-3.5 px-4 font-semibold">Recommended Action</th>
                   <th className="py-3.5 px-4 font-semibold">Due Follow-Up Date</th>
-                  <th className="py-3.5 px-4 font-semibold text-right">Called / Reminded</th>
+                  <th className="py-3.5 px-4 font-semibold text-right">Actions &amp; Final Report</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
@@ -243,23 +274,38 @@ export const FollowUpList: React.FC = () => {
                         </div>
                       </td>
                       <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          disabled={updatingId === item.visit_id}
-                          onClick={() => handleToggleReminder(item)}
-                          className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition disabled:opacity-50 ${
-                            item.reminder_called
-                              ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 hover:bg-emerald-500/30'
-                              : 'bg-slate-900 border-white/15 text-slate-300 hover:text-white hover:border-sky-400/50'
-                          }`}
-                        >
-                          <CheckCircle2
-                            className={`w-3.5 h-3.5 ${
-                              item.reminder_called ? 'text-emerald-400' : 'text-slate-500'
+                        <div className="inline-flex items-center justify-end gap-2">
+                          {(item.is_reviewed ||
+                            item.visit_status === 'verified' ||
+                            (item.scans || []).some((sc) => Boolean(sc.verified_at))) && (
+                            <button
+                              type="button"
+                              onClick={() => openFinalReportForFollowUp(item)}
+                              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/50 text-indigo-100 text-xs font-semibold transition"
+                            >
+                              <FileText className="w-3.5 h-3.5 text-indigo-300" />
+                              <span>Final Report</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={updatingId === item.visit_id}
+                            onClick={() => handleToggleReminder(item)}
+                            className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition disabled:opacity-50 ${
+                              item.reminder_called
+                                ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 hover:bg-emerald-500/30'
+                                : 'bg-slate-900 border-white/15 text-slate-300 hover:text-white hover:border-sky-400/50'
                             }`}
-                          />
-                          <span>{item.reminder_called ? 'Called / Reminded' : 'Mark Reminded'}</span>
-                        </button>
+                          >
+                            <CheckCircle2
+                              className={`w-3.5 h-3.5 ${
+                                item.reminder_called ? 'text-emerald-400' : 'text-slate-500'
+                              }`}
+                            />
+                            <span>{item.reminder_called ? 'Called / Reminded' : 'Mark Reminded'}</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -269,6 +315,14 @@ export const FollowUpList: React.FC = () => {
           </div>
         )}
       </div>
+
+      {reportModalVisit && (
+        <FinalReportModal
+          visit={reportModalVisit}
+          onClose={() => setReportModalVisit(null)}
+          onReportSaved={() => loadFollowUps(windowFilter)}
+        />
+      )}
     </div>
   );
 };

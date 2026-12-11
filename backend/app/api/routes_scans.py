@@ -1,7 +1,12 @@
+import os
+import re
+import smtplib
 from datetime import date, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from urllib.parse import quote
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from sqlalchemy import asc
 from sqlalchemy.orm import Session, joinedload
@@ -25,6 +30,7 @@ from app.models import (
     User,
     Visit,
     VisitReminderUpdatePayload,
+    VisitSendReportPayload,
 )
 from app.services.active_learning import DEFAULT_DATASET_VERSION_TAG
 from app.services.screening_service import ScreeningService
@@ -345,7 +351,185 @@ def download_visit_pdf_report(visit_id: int, db: Session = Depends(get_db)):
         str(pdf_path),
         media_type="application/pdf",
         filename=pdf_filename,
+        content_disposition_type="inline",
+        headers={"Cache-Control": "no-store"},
     )
+
+
+@router.post(
+    "/visits/{visit_id}/send-report",
+    summary="Email Final Verified PDF Report to Patient (SMTP with mailto Fallback)",
+)
+def send_visit_report_email(
+    visit_id: int,
+    payload: VisitSendReportPayload,
+    request: Request,
+    current_user: User = Depends(require_doctor),
+    db: Session = Depends(get_db),
+):
+    recipient_email = payload.recipient_email.strip()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", recipient_email):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Please enter a valid patient email address.",
+        )
+
+    visit = (
+        db.query(Visit)
+        .options(
+            joinedload(Visit.patient),
+            joinedload(Visit.retinal_scans).joinedload(RetinalScan.screening),
+            joinedload(Visit.screenings),
+        )
+        .filter(Visit.id == visit_id)
+        .first()
+    )
+    if not visit:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Visit {visit_id} not found.",
+        )
+
+    # Generate fresh PDF bytes directly from latest PostgreSQL state
+    pdf_filename = f"NETRA_X_Visit_{visit_id}_Report.pdf"
+    pdf_path = Path(
+        PDFReportGenerator.generate_visit_report(
+            visit_id=visit_id,
+            output_filename=pdf_filename,
+            db=db,
+        )
+    )
+    pdf_bytes = pdf_path.read_bytes()
+
+    # Persist patient_email onto visit screenings if not set
+    for scr in list(visit.screenings or []):
+        if not scr.patient_email:
+            scr.patient_email = recipient_email
+    db.commit()
+
+    patient_name = visit.patient.full_name if visit.patient else "Patient"
+    patient_code = (
+        visit.patient.patient_code
+        if visit.patient and visit.patient.patient_code
+        else f"VISIT-{visit.id}"
+    )
+    doc_name = current_user.full_name or current_user.username or "Ophthalmologist"
+    followup_str = (
+        visit.next_followup_date.isoformat()
+        if visit.next_followup_date
+        else "As clinically advised"
+    )
+
+    scans_sorted = sorted(
+        list(visit.retinal_scans or []),
+        key=lambda sc: (0 if str(sc.eye_side).upper() == "OD" else 1, sc.id),
+    )
+    eye_lines = []
+    for sc in scans_sorted:
+        grade_val = (
+            sc.doctor_override_grade
+            if sc.doctor_override_grade is not None
+            else (sc.predicted_grade if sc.predicted_grade is not None else sc.ai_icdr_grade)
+        )
+        q_status = str(sc.quality_status or "PASS").upper()
+        if q_status != "PASS":
+            eye_lines.append(f"- {sc.eye_side}: Retake Required ({q_status})")
+        else:
+            triage_info = get_triage_info(grade_val)
+            line = f"- {sc.eye_side}: Grade {grade_val} ({triage_info['title_en']})"
+            if sc.recommended_action:
+                line += f" | Plan: {sc.recommended_action}"
+            if sc.doctor_notes:
+                line += f" | Notes: {sc.doctor_notes}"
+            eye_lines.append(line)
+
+    public_base = os.environ.get("PUBLIC_BACKEND_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    report_url = f"{public_base}/api/visits/{visit.id}/report.pdf"
+
+    subject = f"NETRA X Retina Clinic - Final Screening Report ({patient_code})"
+    summary_parts = [
+        f"Dear {patient_name},",
+        "",
+        f"Your verified Diabetic Retinopathy screening report from NETRA X Retina Clinic (ID: {patient_code}, Visit #{visit.id}) is ready.",
+        "",
+        "Clinical Findings:",
+        *(eye_lines or ["- Retinal evaluation completed."]),
+        f"Next Follow-Up Date: {followup_str}",
+        f"Reviewing Doctor: {doc_name}",
+    ]
+    if payload.custom_message and payload.custom_message.strip():
+        summary_parts.extend(["", f"Clinic Message: {payload.custom_message.strip()}"])
+    summary_parts.extend(["", f"Clinic Report Link: {report_url}", "", "Regards,", "NETRA X Retina Clinic"])
+    summary_text = "\n".join(summary_parts)
+
+    smtp_host = os.environ.get("SMTP_HOST", "").strip()
+    if smtp_host:
+        smtp_port = int(os.environ.get("SMTP_PORT", "587"))
+        smtp_user = os.environ.get("SMTP_USER", "").strip()
+        smtp_password = os.environ.get("SMTP_PASSWORD", "").strip()
+        smtp_from = os.environ.get("SMTP_FROM", "").strip() or smtp_user or "noreply@netrax.clinic"
+        smtp_use_ssl = os.environ.get("SMTP_USE_SSL", "false").strip().lower() in ("1", "true", "yes")
+        smtp_use_tls = os.environ.get("SMTP_USE_TLS", "true").strip().lower() in ("1", "true", "yes")
+
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = smtp_from
+        msg["To"] = recipient_email
+        msg.set_content(summary_text)
+        msg.add_attachment(
+            pdf_bytes,
+            maintype="application",
+            subtype="pdf",
+            filename=pdf_filename,
+        )
+
+        try:
+            if smtp_use_ssl:
+                with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server:
+                    if smtp_user and smtp_password:
+                        server.login(smtp_user, smtp_password)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                    if smtp_use_tls:
+                        server.starttls()
+                    if smtp_user and smtp_password:
+                        server.login(smtp_user, smtp_password)
+                    server.send_message(msg)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"SMTP email delivery failed: {exc}",
+            )
+
+        return {
+            "status": "sent",
+            "delivery_method": "smtp",
+            "visit_id": visit.id,
+            "recipient_email": recipient_email,
+            "subject": subject,
+            "message": f"Final PDF report attached and sent via email to {recipient_email}.",
+            "summary_text": summary_text,
+            "report_url": report_url,
+            "mailto_url": None,
+        }
+
+    mailto_url = (
+        f"mailto:{quote(recipient_email)}"
+        f"?subject={quote(subject)}"
+        f"&body={quote(summary_text)}"
+    )
+    return {
+        "status": "fallback",
+        "delivery_method": "mailto_fallback",
+        "visit_id": visit.id,
+        "recipient_email": recipient_email,
+        "subject": subject,
+        "message": "SMTP is not configured on this server. Launching email client with your verified clinical summary.",
+        "summary_text": summary_text,
+        "report_url": report_url,
+        "mailto_url": mailto_url,
+    }
 
 
 @router.get(
@@ -361,7 +545,11 @@ def list_followups(
     today = date.today()
     query = (
         db.query(Visit)
-        .options(joinedload(Visit.patient), joinedload(Visit.retinal_scans))
+        .options(
+            joinedload(Visit.patient),
+            joinedload(Visit.retinal_scans).joinedload(RetinalScan.screening),
+            joinedload(Visit.screenings),
+        )
         .filter(Visit.next_followup_date.isnot(None))
     )
 
@@ -384,7 +572,10 @@ def list_followups(
         p: Optional[Patient] = v.patient
         if not p:
             continue
-        scans = list(v.retinal_scans or [])
+        scans = sorted(
+            list(v.retinal_scans or []),
+            key=lambda sc: (0 if str(sc.eye_side).upper() == "OD" else 1, sc.id),
+        )
         verified_grades = [
             (
                 sc.doctor_override_grade
@@ -397,6 +588,8 @@ def list_followups(
         last_grade = max(verified_grades) if verified_grades else None
         actions = [sc.recommended_action for sc in scans if sc.recommended_action]
         rec_action = actions[-1] if actions else None
+        is_reviewed = bool(v.status == "verified" or any(sc.verified_at is not None for sc in scans))
+        patient_email = next((s.patient_email for s in (v.screenings or []) if s.patient_email), None)
 
         items.append(FollowUpItem(
             visit_id=v.id,
@@ -404,6 +597,7 @@ def list_followups(
             patient_code=p.patient_code,
             full_name=p.full_name,
             phone=p.phone,
+            patient_email=patient_email,
             last_verified_grade=last_grade,
             recommended_action=rec_action,
             next_followup_date=v.next_followup_date,
@@ -411,6 +605,8 @@ def list_followups(
             reminder_called=bool(v.reminder_called),
             reminded_at=v.reminded_at,
             visit_status=v.status,
+            is_reviewed=is_reviewed,
+            scans=[_serialize_scan(sc) for sc in scans],
         ))
     return items
 
